@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { Schema } from 'effect';
+import plugin, { createTool } from '../src/index.ts';
+
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=',
+  'base64',
+);
+const webp = Buffer.concat([
+  Buffer.from('RIFF', 'ascii'),
+  Buffer.from([0, 0, 0, 0]),
+  Buffer.from('WEBP', 'ascii'),
+  Buffer.from([1, 2, 3]),
+]);
+const envKeys = [
+  'AZURE_OPENAI_ENDPOINT',
+  'AZURE_OPENAI_BASE_URL',
+  'AZURE_OPENAI_API_KEY',
+  'AZURE_IMAGE_API_KEY',
+  'AZURE_IMAGE_DEPLOYMENT',
+  'AZURE_OPENAI_IMAGE_DEPLOYMENT',
+  'AZURE_OPENAI_IMAGE_API_VERSION',
+] as const;
+
+type Handler = (request: Request) => Response | Promise<Response>;
+type Tool = ReturnType<typeof createTool>;
+
+function jsonResponse(body: unknown, init: { status?: number; headers?: Record<string, string> } = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status: init.status,
+    headers: { 'content-type': 'application/json', ...init.headers },
+  });
+}
+
+async function handleRequest(request: IncomingMessage, response: ServerResponse, handler: Handler): Promise<void> {
+  response.on('error', () => {});
+  try {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk as Buffer));
+    const body = Buffer.concat(chunks);
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(request.headers)) {
+      if (value === undefined) continue;
+      if (Array.isArray(value)) value.forEach((entry) => headers.append(name, entry));
+      else headers.set(name, value);
+    }
+    const webRequest = new Request(new URL(request.url ?? '/', `http://${request.headers.host ?? '127.0.0.1'}`), {
+      method: request.method,
+      headers,
+      body: body.length > 0 ? new Uint8Array(body) : undefined,
+    });
+    const webResponse = await handler(webRequest);
+    if (response.destroyed || response.writableEnded) return;
+    webResponse.headers.forEach((value, name) => response.setHeader(name, value));
+    response.statusCode = webResponse.status;
+    response.end(Buffer.from(await webResponse.arrayBuffer()));
+  } catch (error) {
+    if (!response.headersSent && !response.destroyed) response.writeHead(500, { 'content-type': 'text/plain' });
+    if (!response.writableEnded && !response.destroyed) {
+      response.end(error instanceof Error ? error.message : String(error));
+    }
+  }
+}
+
+async function runTool(tool: Tool, input: unknown, signal: AbortSignal = new AbortController().signal) {
+  return tool.execute(Schema.decodeUnknownSync(tool.input)(input), { signal, progress: async () => {} });
+}
+
+async function fixture(t: TestContext, handler: Handler, options: Record<string, unknown> = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'opencode-azure-image-'));
+  const savedEnv = new Map<string, string | undefined>(envKeys.map((key) => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
+  const server = createServer((request, response) => {
+    void handleRequest(request, response, handler);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('test server did not bind to a TCP port');
+  const baseUrl = `http://127.0.0.1:${(address as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const tool = createTool(
+    { endpoint: baseUrl, apiKey: 'test-key', deployment: 'test deployment', ...options },
+    directory,
+  );
+  return {
+    directory,
+    baseUrl,
+    tool,
+    run: (input: unknown, signal?: AbortSignal) => runTool(tool, input, signal),
+  };
+}
+
+test('generation sends Azure parameters and saves unique PNG files with attachments', async (t) => {
+  const f = await fixture(t, async (request) => {
+    assert.equal(new URL(request.url).pathname, '/openai/deployments/test%20deployment/images/generations');
+    assert.equal(new URL(request.url).searchParams.get('api-version'), '2025-04-01-preview');
+    assert.equal(request.headers.get('api-key'), 'test-key');
+    assert.deepEqual(await request.json(), { prompt: 'test', n: 1, size: '1024x1024', quality: 'medium' });
+    return jsonResponse({ data: [{ b64_json: png.toString('base64'), revised_prompt: 'revised' }] });
+  });
+  const first = await f.run({ prompt: 'test', quality: 'medium', filename: 'sample' });
+  const second = await f.run({ prompt: 'test', quality: 'medium', filename: 'sample' });
+  assert.notEqual(first.output.files[0], second.output.files[0]);
+  assert.ok(first.output.files[0].startsWith(`${f.directory}/generated-images/sample-`));
+  assert.deepEqual(await readFile(first.output.files[0]), png);
+  assert.equal(first.output.revised_prompt, 'revised');
+  const attachment = first.content[1];
+  assert.equal(attachment.type, 'file');
+  if (attachment.type === 'file') {
+    assert.equal(attachment.mime, 'image/png');
+    assert.equal(attachment.uri, `data:image/png;base64,${png.toString('base64')}`);
+  }
+});
+
+test('v1 endpoint uses deployment in model and detects JPEG bytes', async (t) => {
+  const f = await fixture(t, async (request) => {
+    assert.equal(new URL(request.url).pathname, '/openai/v1/images/generations');
+    assert.equal(new URL(request.url).searchParams.get('api-version'), 'preview');
+    const body = (await request.json()) as Record<string, unknown>;
+    assert.equal(body.model, 'custom');
+    assert.equal(body.output_format, 'jpeg');
+    assert.equal(body.output_compression, 80);
+    return jsonResponse({ data: [{ b64_json: Buffer.from([255, 216, 255, 224]).toString('base64') }] });
+  });
+  const tool = createTool(
+    { endpoint: `${f.baseUrl}/openai/v1/`, apiKey: 'test-key', deployment: 'custom' },
+    f.directory,
+  );
+  const result = await runTool(tool, { prompt: 'test', output_format: 'jpeg', output_compression: 80 });
+  assert.ok(result.output.files[0].endsWith('.jpg'));
+  const attachment = result.content[1];
+  assert.equal(attachment.type, 'file');
+  if (attachment.type === 'file') assert.equal(attachment.mime, 'image/jpeg');
+});
+
+test('URL downloads use image bytes rather than content-type and receive no API key', async (t) => {
+  const f = await fixture(t, (request) => {
+    if (new URL(request.url).pathname === '/image') {
+      assert.equal(request.headers.has('api-key'), false);
+      return new Response(png, { headers: { 'content-type': 'application/octet-stream' } });
+    }
+    return jsonResponse({ data: [{ url: new URL('/image', request.url).href }] });
+  });
+  const result = await f.run({ prompt: 'test' });
+  assert.ok(result.output.files[0].endsWith('.png'));
+});
+
+test('batch generation saves uniquely suffixed files for each image format', async (t) => {
+  const f = await fixture(t, async (request) => {
+    assert.deepEqual(await request.json(), { prompt: 'two', n: 2, size: '1024x1024' });
+    return jsonResponse({
+      data: [
+        { b64_json: png.toString('base64'), revised_prompt: 'first revised' },
+        { b64_json: webp.toString('base64'), revised_prompt: 'second revised' },
+      ],
+    });
+  });
+  const result = await f.run({ prompt: 'two', n: 2, filename: 'pair' });
+  assert.equal(result.output.files.length, 2);
+  assert.ok(result.output.files[0].endsWith('-1.png'));
+  assert.ok(result.output.files[1].endsWith('-2.webp'));
+  assert.deepEqual(await readFile(result.output.files[0]), png);
+  assert.deepEqual(await readFile(result.output.files[1]), webp);
+  assert.equal(result.output.revised_prompt, 'second revised');
+  assert.equal(result.content.length, 3);
+  const attachment = result.content[2];
+  assert.equal(attachment.type, 'file');
+  if (attachment.type === 'file') assert.equal(attachment.mime, 'image/webp');
+});
+
+test('invalid inputs and incompatible options fail before an HTTP request', async (t) => {
+  let requests = 0;
+  const f = await fixture(t, () => {
+    requests++;
+    return jsonResponse({});
+  });
+  for (const input of [
+    { prompt: ' ' },
+    { prompt: 'test', n: 1.5 },
+    { prompt: 'test', n: 0 },
+    { prompt: 'test', n: 11 },
+    { prompt: 'test', filename: '../escape' },
+    { prompt: 'test', background: 'transparent', output_format: 'jpeg' },
+    { prompt: 'test', output_compression: 50 },
+  ]) {
+    await assert.rejects(f.run(input));
+  }
+  assert.equal(requests, 0);
+  assert.throws(() => createTool({ timeoutMs: -1 }, f.directory));
+  assert.throws(() => createTool({ endpoint: 123 }, f.directory));
+});
+
+test('Azure errors retain code, request ID, and retry guidance', async (t) => {
+  const f = await fixture(t, () =>
+    jsonResponse(
+      { error: { code: 'RateLimit', message: 'Slow down' } },
+      { status: 429, headers: { 'apim-request-id': 'request-123', 'retry-after': '30' } },
+    ),
+  );
+  await assert.rejects(f.run({ prompt: 'test' }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(
+      error.message,
+      'Azure image request failed (429, RateLimit): Slow down [request ID: request-123] [Retry-After: 30]',
+    );
+    return true;
+  });
+});
+
+test('malformed responses and non-image data are rejected', async (t) => {
+  for (const payload of [
+    'not json',
+    JSON.stringify({ data: [] }),
+    JSON.stringify({ data: [{ b64_json: '%%%' }] }),
+    JSON.stringify({ data: [{ b64_json: Buffer.from('html').toString('base64') }] }),
+  ]) {
+    const f = await fixture(t, () => new Response(payload));
+    await assert.rejects(f.run({ prompt: 'test' }));
+  }
+});
+
+test('cancellation stops before HTTP and timeout interrupts a pending request', async (t) => {
+  let requests = 0;
+  const f = await fixture(
+    t,
+    async () => {
+      requests++;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return jsonResponse({});
+    },
+    { timeoutMs: 20 },
+  );
+  await assert.rejects(f.run({ prompt: 'test' }, AbortSignal.abort()));
+  assert.equal(requests, 0);
+  await assert.rejects(f.run({ prompt: 'test' }));
+  assert.equal(requests, 1);
+});
+
+test('setup registers azure_imagegen from ctx.options and ctx.location.directory', async (t) => {
+  let seenPath = '';
+  let seenApiKey: string | null = null;
+  const f = await fixture(t, (request) => {
+    seenPath = new URL(request.url).pathname;
+    seenApiKey = request.headers.get('api-key');
+    return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+  });
+  const tools: Tool[] = [];
+  const context = {
+    options: { endpoint: f.baseUrl, apiKey: 'setup-key', deployment: 'setup deployment' },
+    location: { directory: f.directory },
+    tool: {
+      async transform(callback: (editor: { add(tool: Tool): void }) => void) {
+        callback({ add: (tool) => tools.push(tool) });
+        return { dispose: async () => {} };
+      },
+    },
+  };
+  await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
+  assert.equal(plugin.id, 'azure-image');
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, 'azure_imagegen');
+  const result = await runTool(tools[0], { prompt: 'from setup' });
+  assert.equal(seenPath, '/openai/deployments/setup%20deployment/images/generations');
+  assert.equal(seenApiKey, 'setup-key');
+  assert.ok(result.output.files[0].startsWith(`${f.directory}/generated-images/`));
+});
+
+test('environment variables supply configuration and plugin options override them', async (t) => {
+  const seen: string[] = [];
+  const f = await fixture(t, (request) => {
+    seen.push(`${new URL(request.url).pathname} ${request.headers.get('api-key')}`);
+    return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+  });
+  process.env.AZURE_OPENAI_ENDPOINT = f.baseUrl;
+  process.env.AZURE_OPENAI_API_KEY = 'env-key';
+  process.env.AZURE_IMAGE_DEPLOYMENT = 'env deployment';
+  await runTool(createTool({}, f.directory), { prompt: 'env only' });
+  assert.deepEqual(seen, ['/openai/deployments/env%20deployment/images/generations env-key']);
+
+  await runTool(
+    createTool({ endpoint: f.baseUrl, apiKey: 'option-key', deployment: 'option deployment' }, f.directory),
+    { prompt: 'options win' },
+  );
+  assert.deepEqual(seen, [
+    '/openai/deployments/env%20deployment/images/generations env-key',
+    '/openai/deployments/option%20deployment/images/generations option-key',
+  ]);
+});
+
+test('missing or invalid configuration fails at creation time, before registration or HTTP', async (t) => {
+  let requests = 0;
+  const f = await fixture(t, () => {
+    requests++;
+    return jsonResponse({});
+  });
+  assert.throws(() => createTool({}, f.directory), /Missing Azure endpoint/);
+  assert.throws(
+    () => createTool({ endpoint: 'not a url', apiKey: 'test-key', deployment: 'test' }, f.directory),
+    /Invalid Azure endpoint/,
+  );
+  assert.throws(
+    () => createTool({ endpoint: 'ftp://example.invalid', apiKey: 'test-key', deployment: 'test' }, f.directory),
+    /must use HTTP or HTTPS/,
+  );
+  const tools: Tool[] = [];
+  const context = {
+    options: {},
+    location: { directory: f.directory },
+    tool: {
+      async transform(callback: (editor: { add(tool: Tool): void }) => void) {
+        callback({ add: (tool) => tools.push(tool) });
+        return { dispose: async () => {} };
+      },
+    },
+  };
+  await assert.rejects(async () => {
+    await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
+  }, /Missing Azure endpoint/);
+  assert.equal(tools.length, 0);
+  assert.equal(requests, 0);
+});
