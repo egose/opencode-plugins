@@ -1,7 +1,9 @@
 import { Plugin } from '@opencode/plugin';
 import type { ToolContext } from '@opencode/plugin/promise/tool';
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { Option, Schema } from 'effect';
 
@@ -20,6 +22,7 @@ const Options = Schema.Struct({
   deployment: Schema.optional(NonBlankString),
   apiVersion: Schema.optional(NonBlankString),
   timeoutMs: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_147_483_647 }))),
+  logPath: Schema.optional(Schema.Union([NonBlankString, Schema.Literal(false)])),
 });
 
 const Input = Schema.Struct({
@@ -100,6 +103,7 @@ export function createTool(options: unknown, directory: string) {
   const configured = Schema.decodeUnknownSync(Options)(options ?? {});
   // Fail plugin load before registration when Azure configuration is unresolved or invalid.
   requireConfig(configured);
+  const log = createMetadataLogger(configured.logPath ?? defaultLogPath());
   return {
     name: 'azure_imagegen',
     description:
@@ -107,60 +111,91 @@ export function createTool(options: unknown, directory: string) {
     input: Input,
     output: Output,
     execute: async (input: typeof Input.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) => {
-      const config = requireConfig(configured);
-      const request = generationRequest(config, input);
-      const signal = AbortSignal.any([toolCtx.signal, AbortSignal.timeout(config.timeoutMs)]);
-      signal.throwIfAborted();
-      await toolCtx.progress({ title: 'Generating images with Azure' });
+      const startedAt = Date.now();
+      let deployment: string | undefined;
+      try {
+        const config = requireConfig(configured);
+        deployment = config.deployment;
+        const request = generationRequest(config, input);
+        const signal = AbortSignal.any([toolCtx.signal, AbortSignal.timeout(config.timeoutMs)]);
+        signal.throwIfAborted();
+        await toolCtx.progress({ title: 'Generating images with Azure' });
 
-      const items = await readResponse(
-        await fetch(request.url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'api-key': config.apiKey },
-          body: JSON.stringify(request.body),
-          signal,
-        }),
-      );
-      const images = await Promise.all(
-        items.map(async (item) => {
-          const bytes = await readImage(item, signal);
-          return { bytes, format: imageFormat(bytes) };
-        }),
-      );
+        const items = await readResponse(
+          await fetch(request.url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'api-key': config.apiKey },
+            body: JSON.stringify(request.body),
+            signal,
+          }),
+        );
+        const images = await Promise.all(
+          items.map(async (item) => {
+            const bytes = await readImage(item, signal);
+            return { bytes, format: imageFormat(bytes) };
+          }),
+        );
 
-      signal.throwIfAborted();
-      await toolCtx.progress({ title: 'Saving generated images' });
-      const outDir = path.resolve(directory, input.outputDir ?? 'generated-images');
-      await mkdir(outDir, { recursive: true });
-      const prefix = `${input.filename ?? slugify(input.prompt)}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
-      const saved = await Promise.all(
-        images.map(async (image, index) => {
-          const file = path.join(outDir, `${prefix}${images.length === 1 ? '' : `-${index + 1}`}.${image.format.ext}`);
-          await writeFile(file, image.bytes, { flag: 'wx', signal });
-          return {
-            file,
-            content: {
-              type: 'file' as const,
-              uri: `data:${image.format.mime};base64,${image.bytes.toString('base64')}`,
-              mime: image.format.mime,
-              name: file,
+        signal.throwIfAborted();
+        await toolCtx.progress({ title: 'Saving generated images' });
+        const outDir = path.resolve(directory, input.outputDir ?? 'generated-images');
+        await mkdir(outDir, { recursive: true });
+        const prefix = `${input.filename ?? slugify(input.prompt)}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+        const saved = await Promise.all(
+          images.map(async (image, index) => {
+            const file = path.join(
+              outDir,
+              `${prefix}${images.length === 1 ? '' : `-${index + 1}`}.${image.format.ext}`,
+            );
+            await writeFile(file, image.bytes, { flag: 'wx', signal });
+            return {
+              file,
+              content: {
+                type: 'file' as const,
+                uri: `data:${image.format.mime};base64,${image.bytes.toString('base64')}`,
+                mime: image.format.mime,
+                name: file,
+              },
+            };
+          }),
+        );
+        const files = saved.map((image) => image.file);
+        const revised = [...items].reverse().find((item) => item.revised_prompt)?.revised_prompt;
+
+        log({
+          event: 'generated',
+          deployment: config.deployment,
+          endpoint: request.url.origin,
+          apiVersion: request.url.searchParams.get('api-version') ?? undefined,
+          size: input.size ?? DEFAULT_SIZE,
+          quality: input.quality,
+          background: input.background,
+          outputFormat: input.output_format,
+          n: images.length,
+          formats: images.map((image) => image.format.ext),
+          files: files.map((file) => path.basename(file)),
+          totalBytes: images.reduce((total, image) => total + image.bytes.length, 0),
+          durationMs: Date.now() - startedAt,
+        });
+        return {
+          output: { files, ...(revised ? { revised_prompt: revised } : {}) },
+          content: [
+            {
+              type: 'text' as const,
+              text: `Generated ${files.length} image${files.length === 1 ? '' : 's'}:\n${files.join('\n')}${revised ? `\n\nRevised prompt: ${revised}` : ''}`,
             },
-          };
-        }),
-      );
-      const files = saved.map((image) => image.file);
-      const revised = [...items].reverse().find((item) => item.revised_prompt)?.revised_prompt;
-
-      return {
-        output: { files, ...(revised ? { revised_prompt: revised } : {}) },
-        content: [
-          {
-            type: 'text' as const,
-            text: `Generated ${files.length} image${files.length === 1 ? '' : 's'}:\n${files.join('\n')}${revised ? `\n\nRevised prompt: ${revised}` : ''}`,
-          },
-          ...saved.map((image) => image.content),
-        ],
-      };
+            ...saved.map((image) => image.content),
+          ],
+        };
+      } catch (error) {
+        log({
+          event: 'failed',
+          deployment,
+          ...failureFields(error, toolCtx.signal),
+          durationMs: Date.now() - startedAt,
+        });
+        throw error;
+      }
     },
   };
 }
@@ -171,6 +206,47 @@ function isDisabled(options: unknown): boolean {
   if (enabled === undefined) return false;
   if (typeof enabled !== 'boolean') throw new Error('azure-image: enabled must be a boolean');
   return !enabled;
+}
+
+function defaultLogPath(): string {
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'opencode', 'azure-image.jsonl');
+}
+
+function createMetadataLogger(logPath: string | false): (payload: Record<string, unknown>) => void {
+  return (payload) => {
+    if (logPath === false) return;
+    try {
+      mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+      appendFileSync(logPath, JSON.stringify({ time: new Date().toISOString(), ...payload }) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    } catch {
+      // Observability must not interrupt generation.
+    }
+  };
+}
+
+// Classify a failure for the metadata log without copying error messages,
+// which can contain Azure response text.
+function failureFields(error: unknown, signal: AbortSignal): Record<string, unknown> {
+  if (signal.aborted || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'))) {
+    return { reason: 'aborted' };
+  }
+  const message = error instanceof Error ? error.message : '';
+  const azure = /^Azure image request failed \((\d{3})(?:, ([A-Za-z0-9_-]+))?\):/u.exec(message);
+  if (azure) {
+    return {
+      reason: 'azure-error',
+      azureStatus: Number(azure[1]),
+      ...(azure[2] ? { azureCode: azure[2] } : {}),
+    };
+  }
+  if (/^(Missing|Invalid) Azure/u.test(message) || message === 'Azure endpoint must use HTTP or HTTPS') {
+    return { reason: 'configuration' };
+  }
+  if (/^(Transparent backgrounds|output_compression)/u.test(message)) return { reason: 'invalid-input' };
+  return { reason: 'unexpected' };
 }
 
 function requireConfig(options: typeof Options.Type) {
