@@ -29,7 +29,7 @@ const envKeys = [
 ] as const;
 
 type Handler = (request: Request) => Response | Promise<Response>;
-type Tool = ReturnType<typeof createTool>;
+type Tool = NonNullable<ReturnType<typeof createTool>>;
 
 function jsonResponse(body: unknown, init: { status?: number; headers?: Record<string, string> } = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -95,7 +95,7 @@ async function fixture(t: TestContext, handler: Handler, options: Record<string,
   const tool = createTool(
     { endpoint: baseUrl, apiKey: 'test-key', deployment: 'test deployment', ...options },
     directory,
-  );
+  )!;
   return {
     directory,
     baseUrl,
@@ -139,7 +139,7 @@ test('v1 endpoint uses deployment in model and detects JPEG bytes', async (t) =>
   const tool = createTool(
     { endpoint: `${f.baseUrl}/openai/v1/`, apiKey: 'test-key', deployment: 'custom' },
     f.directory,
-  );
+  )!;
   const result = await runTool(tool, { prompt: 'test', output_format: 'jpeg', output_compression: 80 });
   assert.ok(result.output.files[0].endsWith('.jpg'));
   const attachment = result.content[1];
@@ -288,11 +288,11 @@ test('environment variables supply configuration and plugin options override the
   process.env.AZURE_OPENAI_ENDPOINT = f.baseUrl;
   process.env.AZURE_OPENAI_API_KEY = 'env-key';
   process.env.AZURE_IMAGE_DEPLOYMENT = 'env deployment';
-  await runTool(createTool({}, f.directory), { prompt: 'env only' });
+  await runTool(createTool({}, f.directory)!, { prompt: 'env only' });
   assert.deepEqual(seen, ['/openai/deployments/env%20deployment/images/generations env-key']);
 
   await runTool(
-    createTool({ endpoint: f.baseUrl, apiKey: 'option-key', deployment: 'option deployment' }, f.directory),
+    createTool({ endpoint: f.baseUrl, apiKey: 'option-key', deployment: 'option deployment' }, f.directory)!,
     { prompt: 'options win' },
   );
   assert.deepEqual(seen, [
@@ -332,4 +332,32 @@ test('missing or invalid configuration fails at creation time, before registrati
   }, /Missing Azure endpoint/);
   assert.equal(tools.length, 0);
   assert.equal(requests, 0);
+});
+
+test('enabled: false loads as a no-op without configuration validation or registration', async (t) => {
+  const f = await fixture(t, () => jsonResponse({}));
+  // No credentials are resolved from the cleared environment, and even
+  // otherwise-invalid options are ignored while disabled.
+  assert.equal(createTool({ enabled: false }, f.directory), undefined);
+  assert.equal(createTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
+  assert.throws(() => createTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
+
+  const tools: Tool[] = [];
+  const context = {
+    options: { enabled: false },
+    location: { directory: f.directory },
+    tool: {
+      async transform(callback: (editor: { add(tool: Tool): void }) => void) {
+        callback({ add: (tool) => tools.push(tool) });
+        return { dispose: async () => {} };
+      },
+    },
+  };
+  await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
+  assert.equal(tools.length, 0);
+
+  const enabledContext = { ...context, options: { enabled: true, endpoint: f.baseUrl, apiKey: 'k', deployment: 'd' } };
+  await plugin.setup(enabledContext as unknown as Parameters<typeof plugin.setup>[0]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, 'azure_imagegen');
 });

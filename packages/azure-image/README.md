@@ -73,13 +73,14 @@ full commit SHA: branches and tags are re-checked for updates (and
 Plugin `options` take precedence over environment variables. Held values never
 leave the OpenCode server process; the model only sees the tool definition.
 
-| Option       | Environment fallback                                           | Description                                                                                  |
-| ------------ | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `endpoint`   | `AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_BASE_URL`          | Resource root (`https://<resource>.openai.azure.com`) or a v1 base URL (`.../openai/v1/`)    |
-| `apiKey`     | `AZURE_OPENAI_API_KEY`, then `AZURE_IMAGE_API_KEY`             | Azure OpenAI API key for the resource                                                        |
-| `deployment` | `AZURE_IMAGE_DEPLOYMENT`, then `AZURE_OPENAI_IMAGE_DEPLOYMENT` | GPT-image deployment name                                                                    |
-| `apiVersion` | `AZURE_OPENAI_IMAGE_API_VERSION`                               | Defaults to `2025-04-01-preview` for deployment-scoped endpoints, `preview` for v1 endpoints |
-| `timeoutMs`  | — (default `300000`)                                           | Shared budget for generation, download, and saving; session cancellation still applies       |
+| Option       | Environment fallback                                           | Description                                                                                                                                                                                                                                                           |
+| ------------ | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`    | — (default `true`)                                             | `false` loads the plugin as a no-op: `azure_imagegen` is not registered and no other option or credential validation runs, so the package entry (with or without complete configuration) can stay in place while turned off. Flip back to `true` and reload to enable |
+| `endpoint`   | `AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_BASE_URL`          | Resource root (`https://<resource>.openai.azure.com`) or a v1 base URL (`.../openai/v1/`)                                                                                                                                                                             |
+| `apiKey`     | `AZURE_OPENAI_API_KEY`, then `AZURE_IMAGE_API_KEY`             | Azure OpenAI API key for the resource                                                                                                                                                                                                                                 |
+| `deployment` | `AZURE_IMAGE_DEPLOYMENT`, then `AZURE_OPENAI_IMAGE_DEPLOYMENT` | GPT-image deployment name                                                                                                                                                                                                                                             |
+| `apiVersion` | `AZURE_OPENAI_IMAGE_API_VERSION`                               | Defaults to `2025-04-01-preview` for deployment-scoped endpoints, `preview` for v1 endpoints                                                                                                                                                                          |
+| `timeoutMs`  | — (default `300000`)                                           | Shared budget for generation, download, and saving; session cancellation still applies                                                                                                                                                                                |
 
 Use an `https://` endpoint for any remote resource: the plugin also accepts
 `http://` (for local proxies and test servers), but a remote plaintext endpoint
@@ -112,7 +113,7 @@ a retry could pay for a second generation, so the model/user decides.
 
 ## Limitations
 
-- Configuration is validated when the plugin loads: if the endpoint, API key,
+- Unless `enabled: false`, configuration is validated when the plugin loads: if the endpoint, API key,
   or deployment cannot be resolved from options and the server process
   environment, or the endpoint is not a valid HTTP(S) URL, plugin load fails
   and `azure_imagegen` is not registered. Fix the configuration and reload

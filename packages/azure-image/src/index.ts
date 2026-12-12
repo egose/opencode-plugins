@@ -14,6 +14,7 @@ const V1_API_VERSION = 'preview';
 const MAX_ERROR_DETAIL_LENGTH = 500;
 
 const Options = Schema.Struct({
+  enabled: Schema.optional(Schema.Boolean),
   endpoint: Schema.optional(NonBlankString),
   apiKey: Schema.optional(NonBlankString),
   deployment: Schema.optional(NonBlankString),
@@ -85,6 +86,7 @@ export default Plugin.define({
   id: 'azure-image',
   setup: async (ctx) => {
     const tool = createTool(ctx.options, ctx.location.directory);
+    if (!tool) return;
     await ctx.tool.transform((tools) => {
       tools.add(tool);
     });
@@ -92,6 +94,9 @@ export default Plugin.define({
 });
 
 export function createTool(options: unknown, directory: string) {
+  // A disabled plugin loads as a no-op: no tool is created and no other
+  // option or credential validation runs, so its config can stay in place.
+  if (isDisabled(options)) return undefined;
   const configured = Schema.decodeUnknownSync(Options)(options ?? {});
   // Fail plugin load before registration when Azure configuration is unresolved or invalid.
   requireConfig(configured);
@@ -158,6 +163,14 @@ export function createTool(options: unknown, directory: string) {
       };
     },
   };
+}
+
+function isDisabled(options: unknown): boolean {
+  if (typeof options !== 'object' || options === null) return false;
+  const { enabled } = options as { enabled?: unknown };
+  if (enabled === undefined) return false;
+  if (typeof enabled !== 'boolean') throw new Error('azure-image: enabled must be a boolean');
+  return !enabled;
 }
 
 function requireConfig(options: typeof Options.Type) {
