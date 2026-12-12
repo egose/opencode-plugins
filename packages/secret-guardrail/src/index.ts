@@ -6,7 +6,13 @@ import { createMetadataLogger, defaultLogPath } from './logging.ts';
 export default Plugin.define({
   id: 'secret-guardrail',
   async setup(ctx) {
-    const { gitleaksPath, logPath } = ctx.options;
+    const { enabled, gitleaksPath, logPath } = ctx.options;
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      throw new Error('secret-guardrail: enabled must be a boolean');
+    }
+    // A disabled plugin loads as a no-op: no hooks or commands are registered
+    // and no other option validation runs, so its config can stay in place.
+    if (enabled === false) return;
     if (gitleaksPath !== undefined && (typeof gitleaksPath !== 'string' || !gitleaksPath.trim())) {
       throw new Error('secret-guardrail: gitleaksPath must be a non-empty executable path');
     }

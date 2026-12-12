@@ -91,9 +91,33 @@ test(
 );
 
 test('invalid path options are rejected without echoing their values', async () => {
-  for (const options of [{ gitleaksPath: 123 }, { gitleaksPath: ' ' }, { logPath: true }, { logPath: '' }]) {
+  for (const options of [
+    { gitleaksPath: 123 },
+    { gitleaksPath: ' ' },
+    { logPath: true },
+    { logPath: '' },
+    { enabled: 'false' },
+  ]) {
     const h = mockContext(options);
-    await assert.rejects(async () => plugin.setup(h.context), /secret-guardrail: (gitleaksPath|logPath) must be/);
+    await assert.rejects(
+      async () => plugin.setup(h.context),
+      /secret-guardrail: (enabled|gitleaksPath|logPath) must be/,
+    );
     assert.equal(h.hooks.size, 0);
   }
+});
+
+test('enabled: false loads as a no-op without validation or registration', async () => {
+  // Even otherwise-invalid options are ignored while disabled.
+  const disabled = mockContext({ enabled: false, gitleaksPath: 123, logPath: true });
+  const cleanup = await plugin.setup(disabled.context);
+  assert.equal(cleanup, undefined);
+  assert.equal(disabled.hooks.size, 0);
+  assert.equal(disabled.commands.length, 0);
+
+  const enabled = mockContext({ enabled: true, gitleaksPath: '/not/installed/gitleaks', logPath: false });
+  const enabledCleanup = await plugin.setup(enabled.context);
+  assert.deepEqual([...enabled.hooks.keys()], ['prompt', 'context']);
+  assert.equal(enabled.commands[0].name, 'secrets-stats');
+  if (enabledCleanup) await enabledCleanup();
 });
