@@ -1,0 +1,32 @@
+{
+  "name": "opencode-azure-image",
+  "version": "0.1.0",
+  "description": "Generate images with Azure OpenAI GPT-image deployments from OpenCode V2",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egose/opencode-plugins.git",
+    "directory": "packages/azure-image"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "azure",
+    "openai",
+    "images"
+  ],
+  "scripts": {
+    "typecheck": "tsc --project tsconfig.json",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.2.7",
+    "effect": "4.1.0"
+  }
+}

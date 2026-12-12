@@ -10,14 +10,16 @@ the repository root is not a plugin.
 | Plugin                                        | Purpose                                                                  | External requirements                                                          |
 | --------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
 | [secret-guardrail](packages/secret-guardrail) | Redact detected secrets from submitted prompts and outgoing chat context | User-installed [Gitleaks CLI](https://github.com/gitleaks/gitleaks#installing) |
+| [azure-image](packages/azure-image)           | Generate and save images with Azure OpenAI GPT-image deployments         | Azure OpenAI GPT-image deployment (endpoint, API key, deployment name)         |
 
 ## Install a plugin directly from GitHub
 
-Once the package files are committed and pushed to `main`, install
-`secret-guardrail` without a local clone or npm publication:
+Once the package files are committed and pushed to `main`, install a plugin
+without a local clone or npm publication:
 
 ```sh
 opencode plugin add 'github:egose/opencode-plugins#main::path:packages/secret-guardrail'
+opencode plugin add 'github:egose/opencode-plugins#main::path:packages/azure-image'
 ```
 
 The CLI adds the plugin to your global OpenCode configuration. Alternatively,
@@ -44,9 +46,10 @@ Branch and tag references stay moveable: OpenCode re-checks them for updates,
 and `opencode plugin update` re-resolves the revision to its current commit.
 Use a full commit SHA instead when the installed revision should stay frozen.
 
-**Gitleaks must still be installed separately and available to the OpenCode
-server.** See the [plugin README](packages/secret-guardrail/README.md) for executable
-resolution and options.
+**Each plugin's external prerequisites must still be satisfied in the OpenCode
+server process** — Gitleaks for `secret-guardrail`, an Azure GPT-image
+deployment for `azure-image`. See each plugin's README for executable
+resolution, options, and limitations.
 
 ## Releases
 

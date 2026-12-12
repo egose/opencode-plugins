@@ -97,10 +97,11 @@ No npm publication is required for local-directory or Git installation.
 
 ## Options
 
-| Option         | Default                                                                                            | Description                                                                                      |
-| -------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `gitleaksPath` | Automatic resolution                                                                               | Path to the executable, not a shell command or argument string. An absolute path is recommended. |
-| `logPath`      | `$XDG_CONFIG_HOME/opencode/secret-guardrail.jsonl`, or `~/.config/opencode/secret-guardrail.jsonl` | Metadata-only JSONL log. Use an absolute path to override it or `false` to disable file logging. |
+| Option         | Default                                                                                            | Description                                                                                                                                                                                                                                       |
+| -------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`      | `true`                                                                                             | `false` loads the plugin as a no-op: no prompt/context hooks or `/secrets-stats` command are registered and no other option validation runs, so the package entry can stay in place while turned off. Flip back to `true` and reload to re-enable |
+| `gitleaksPath` | Automatic resolution                                                                               | Path to the executable, not a shell command or argument string. An absolute path is recommended.                                                                                                                                                  |
+| `logPath`      | `$XDG_CONFIG_HOME/opencode/secret-guardrail.jsonl`, or `~/.config/opencode/secret-guardrail.jsonl` | Metadata-only JSONL log. Use an absolute path to override it or `false` to disable file logging.                                                                                                                                                  |
 
 Executable resolution, in order:
 
