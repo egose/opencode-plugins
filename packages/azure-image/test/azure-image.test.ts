@@ -93,7 +93,7 @@ async function fixture(t: TestContext, handler: Handler, options: Record<string,
     }
   });
   const tool = createTool(
-    { endpoint: baseUrl, apiKey: 'test-key', deployment: 'test deployment', ...options },
+    { endpoint: baseUrl, apiKey: 'test-key', deployment: 'test deployment', logPath: false, ...options },
     directory,
   )!;
   return {
@@ -360,4 +360,76 @@ test('enabled: false loads as a no-op without configuration validation or regist
   await plugin.setup(enabledContext as unknown as Parameters<typeof plugin.setup>[0]);
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, 'azure_imagegen');
+});
+
+test('generation logs metadata-only results and logPath options control the destination', async (t) => {
+  const logDirectory = await mkdtemp(join(tmpdir(), 'opencode-azure-image-log-'));
+  const xdgDirectory = await mkdtemp(join(tmpdir(), 'opencode-azure-image-xdg-'));
+  t.after(async () => {
+    await rm(logDirectory, { recursive: true, force: true });
+    await rm(xdgDirectory, { recursive: true, force: true });
+  });
+  const logPath = join(logDirectory, 'logs', 'azure-image.jsonl');
+  const ok = await fixture(t, () => jsonResponse({ data: [{ b64_json: png.toString('base64') }] }), { logPath });
+  await ok.run({ prompt: 'log probe prompt', quality: 'low' });
+  const failing = await fixture(
+    t,
+    () => jsonResponse({ error: { code: 'RateLimit', message: 'Slow down' } }, { status: 429 }),
+    { logPath },
+  );
+  await assert.rejects(failing.run({ prompt: 'log probe prompt' }));
+
+  const text = await readFile(logPath, 'utf8');
+  const entries = text
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(entries.length, 2);
+  const [generated, failed] = entries;
+  assert.equal(typeof generated.time, 'string');
+  assert.equal(generated.event, 'generated');
+  assert.equal(generated.deployment, 'test deployment');
+  assert.equal(generated.endpoint, ok.baseUrl);
+  assert.equal(generated.apiVersion, '2025-04-01-preview');
+  assert.equal(generated.size, '1024x1024');
+  assert.equal(generated.quality, 'low');
+  assert.equal(generated.n, 1);
+  assert.deepEqual(generated.formats, ['png']);
+  assert.equal((generated.files as string[]).length, 1);
+  assert.ok((generated.files as string[])[0].endsWith('.png'));
+  assert.ok(!(generated.files as string[])[0].includes('/'));
+  assert.equal(generated.totalBytes, png.length);
+  assert.equal(typeof generated.durationMs, 'number');
+  assert.deepEqual(Object.keys(failed).sort(), [
+    'azureCode',
+    'azureStatus',
+    'deployment',
+    'durationMs',
+    'event',
+    'reason',
+    'time',
+  ]);
+  assert.equal(failed.event, 'failed');
+  assert.equal(failed.reason, 'azure-error');
+  assert.equal(failed.azureStatus, 429);
+  assert.equal(failed.azureCode, 'RateLimit');
+  assert.equal(failed.deployment, 'test deployment');
+  for (const sensitive of ['test-key', 'log probe prompt', 'Slow down', png.toString('base64')]) {
+    assert.ok(!text.includes(sensitive));
+  }
+
+  assert.throws(() => createTool({ logPath: true }, ok.directory));
+  assert.throws(() => createTool({ logPath: ' ' }, ok.directory));
+  assert.throws(() => createTool({ logPath: 123 }, ok.directory));
+
+  // logPath: false (the fixture default) writes nothing to the default location.
+  const savedXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = xdgDirectory;
+  t.after(() => {
+    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdg;
+  });
+  const silent = await fixture(t, () => jsonResponse({ data: [{ b64_json: png.toString('base64') }] }));
+  await silent.run({ prompt: 'quiet' });
+  await assert.rejects(readFile(join(xdgDirectory, 'opencode', 'azure-image.jsonl'), 'utf8'));
 });
