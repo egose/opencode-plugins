@@ -3,7 +3,9 @@
 An OpenCode V2 server plugin that adds the `azure_imagegen` tool. The tool
 calls an Azure OpenAI GPT-image deployment (`images/generations`), saves each
 generated image to disk, and returns both the file paths and the image itself
-as a model-visible attachment.
+as a model-visible attachment. `/azure-image-stats` shows generation counts,
+failures, image/byte totals, and the last generated files for the current
+plugin instance.
 
 ## Prerequisites
 
@@ -73,15 +75,15 @@ full commit SHA: branches and tags are re-checked for updates (and
 Plugin `options` take precedence over environment variables. Held values never
 leave the OpenCode server process; the model only sees the tool definition.
 
-| Option       | Environment fallback                                           | Description                                                                                                                                                                                                                                                           |
-| ------------ | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- |
-| `enabled`    | — (default `true`)                                             | `false` loads the plugin as a no-op: `azure_imagegen` is not registered and no other option or credential validation runs, so the package entry (with or without complete configuration) can stay in place while turned off. Flip back to `true` and reload to enable |
-| `endpoint`   | `AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_BASE_URL`          | Resource root (`https://<resource>.openai.azure.com`) or a v1 base URL (`.../openai/v1/`)                                                                                                                                                                             |
-| `apiKey`     | `AZURE_OPENAI_API_KEY`, then `AZURE_IMAGE_API_KEY`             | Azure OpenAI API key for the resource                                                                                                                                                                                                                                 |
-| `deployment` | `AZURE_IMAGE_DEPLOYMENT`, then `AZURE_OPENAI_IMAGE_DEPLOYMENT` | GPT-image deployment name                                                                                                                                                                                                                                             |
-| `apiVersion` | `AZURE_OPENAI_IMAGE_API_VERSION`                               | Defaults to `2025-04-01-preview` for deployment-scoped endpoints, `preview` for v1 endpoints                                                                                                                                                                          |
-| `timeoutMs`  | — (default `300000`)                                           | Shared budget for generation, download, and saving; session cancellation still applies                                                                                                                                                                                |
-| `logPath`    | — (default `~/.config/opencode/azure-image.jsonl`)             | Metadata-only JSONL log (see Logging below); an absolute path overrides it, `false` disables logging                                                                                                                                                                  |     |
+| Option       | Environment fallback                                           | Description                                                                                                                                                                                                                                                                                                 |
+| ------------ | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- |
+| `enabled`    | — (default `true`)                                             | `false` loads the plugin as a no-op: `azure_imagegen` and the `/azure-image-stats` command are not registered and no other option or credential validation runs, so the package entry (with or without complete configuration) can stay in place while turned off. Flip back to `true` and reload to enable |
+| `endpoint`   | `AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_BASE_URL`          | Resource root (`https://<resource>.openai.azure.com`) or a v1 base URL (`.../openai/v1/`)                                                                                                                                                                                                                   |
+| `apiKey`     | `AZURE_OPENAI_API_KEY`, then `AZURE_IMAGE_API_KEY`             | Azure OpenAI API key for the resource                                                                                                                                                                                                                                                                       |
+| `deployment` | `AZURE_IMAGE_DEPLOYMENT`, then `AZURE_OPENAI_IMAGE_DEPLOYMENT` | GPT-image deployment name                                                                                                                                                                                                                                                                                   |
+| `apiVersion` | `AZURE_OPENAI_IMAGE_API_VERSION`                               | Defaults to `2025-04-01-preview` for deployment-scoped endpoints, `preview` for v1 endpoints                                                                                                                                                                                                                |
+| `timeoutMs`  | — (default `300000`)                                           | Shared budget for generation, download, and saving; session cancellation still applies                                                                                                                                                                                                                      |
+| `logPath`    | — (default `~/.config/opencode/azure-image.jsonl`)             | Metadata-only JSONL log (see Logging below); an absolute path overrides it, `false` disables logging                                                                                                                                                                                                        |     |
 
 Use an `https://` endpoint for any remote resource: the plugin also accepts
 `http://` (for local proxies and test servers), but a remote plaintext endpoint
@@ -123,6 +125,13 @@ category plus Azure status/code when available. Prompts, API keys, image
 bytes, and Azure error messages are never logged. Set `"logPath": false` to
 disable logging; logging failures never interrupt generation. The OpenCode
 session transcript still records the tool call itself, as with any tool.
+
+`/azure-image-stats` summarizes the current plugin instance since it last
+loaded — calls, generated/failed counts with average generation time, images,
+bytes, formats, failure reasons and Azure statuses/codes, and the last
+generated file basenames. These counters are kept in memory (like
+secret-guardrail's `/secrets-stats`), not read from the JSONL log, so they
+reset on plugin reload.
 
 ## Limitations
 
