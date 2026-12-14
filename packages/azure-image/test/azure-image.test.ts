@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Schema } from 'effect';
 import type { CommandDefinition, CommandInvocation } from '@opencode/plugin/promise/command';
-import plugin, { createTool } from '../src/index.ts';
+import plugin, { createEditTool, createTool } from '../src/index.ts';
 
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=',
@@ -19,6 +19,7 @@ const webp = Buffer.concat([
   Buffer.from('WEBP', 'ascii'),
   Buffer.from([1, 2, 3]),
 ]);
+const jpeg = Buffer.from([255, 216, 255, 224, 0, 0, 255, 217]);
 const envKeys = [
   'AZURE_OPENAI_ENDPOINT',
   'AZURE_OPENAI_BASE_URL',
@@ -31,6 +32,7 @@ const envKeys = [
 
 type Handler = (request: Request) => Response | Promise<Response>;
 type Tool = NonNullable<ReturnType<typeof createTool>>;
+type EditTool = NonNullable<ReturnType<typeof createEditTool>>;
 
 function jsonResponse(body: unknown, init: { status?: number; headers?: Record<string, string> } = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -73,6 +75,10 @@ async function runTool(tool: Tool, input: unknown, signal: AbortSignal = new Abo
   return tool.execute(Schema.decodeUnknownSync(tool.input)(input), { signal, progress: async () => {} });
 }
 
+async function runEditTool(tool: EditTool, input: unknown, signal: AbortSignal = new AbortController().signal) {
+  return tool.execute(Schema.decodeUnknownSync(tool.input)(input), { signal, progress: async () => {} });
+}
+
 async function fixture(t: TestContext, handler: Handler, options: Record<string, unknown> = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'opencode-azure-image-'));
   const savedEnv = new Map<string, string | undefined>(envKeys.map((key) => [key, process.env[key]]));
@@ -93,15 +99,22 @@ async function fixture(t: TestContext, handler: Handler, options: Record<string,
       else process.env[key] = value;
     }
   });
-  const tool = createTool(
-    { endpoint: baseUrl, apiKey: 'test-key', deployment: 'test deployment', logPath: false, ...options },
-    directory,
-  )!;
+  const toolOptions = {
+    endpoint: baseUrl,
+    apiKey: 'test-key',
+    deployment: 'test deployment',
+    logPath: false,
+    ...options,
+  };
+  const tool = createTool(toolOptions, directory)!;
+  const editTool = createEditTool(toolOptions, directory)!;
   return {
     directory,
     baseUrl,
     tool,
+    editTool,
     run: (input: unknown, signal?: AbortSignal) => runTool(tool, input, signal),
+    runEdit: (input: unknown, signal?: AbortSignal) => runEditTool(editTool, input, signal),
   };
 }
 
@@ -251,7 +264,7 @@ test('cancellation stops before HTTP and timeout interrupts a pending request', 
   assert.equal(requests, 1);
 });
 
-test('setup registers azure_imagegen from ctx.options and ctx.location.directory', async (t) => {
+test('setup registers azure_imagegen and azure_imageedit from ctx.options and ctx.location.directory', async (t) => {
   let seenPath = '';
   let seenApiKey: string | null = null;
   const f = await fixture(t, (request) => {
@@ -282,8 +295,9 @@ test('setup registers azure_imagegen from ctx.options and ctx.location.directory
   };
   await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
   assert.equal(plugin.id, 'azure-image');
-  assert.equal(tools.length, 1);
+  assert.equal(tools.length, 2);
   assert.equal(tools[0].name, 'azure_imagegen');
+  assert.equal(tools[1].name, 'azure_imageedit');
   assert.equal(commands.length, 1);
   assert.equal(commands[0].name, 'azure-image-stats');
   const result = await runTool(tools[0], { prompt: 'from setup' });
@@ -363,8 +377,11 @@ test('enabled: false loads as a no-op without configuration validation or regist
   // No credentials are resolved from the cleared environment, and even
   // otherwise-invalid options are ignored while disabled.
   assert.equal(createTool({ enabled: false }, f.directory), undefined);
+  assert.equal(createEditTool({ enabled: false }, f.directory), undefined);
   assert.equal(createTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
+  assert.equal(createEditTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
   assert.throws(() => createTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
+  assert.throws(() => createEditTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
 
   const tools: Tool[] = [];
   const commands: CommandDefinition[] = [];
@@ -393,8 +410,9 @@ test('enabled: false loads as a no-op without configuration validation or regist
 
   const enabledContext = { ...context, options: { enabled: true, endpoint: f.baseUrl, apiKey: 'k', deployment: 'd' } };
   await plugin.setup(enabledContext as unknown as Parameters<typeof plugin.setup>[0]);
-  assert.equal(tools.length, 1);
+  assert.equal(tools.length, 2);
   assert.equal(tools[0].name, 'azure_imagegen');
+  assert.equal(tools[1].name, 'azure_imageedit');
   assert.equal(commands.length, 1);
   assert.equal(commands[0].name, 'azure-image-stats');
 });
@@ -473,8 +491,8 @@ test('generation logs metadata-only results and logPath options control the dest
 
 test('setup registers azure-image-stats reporting in-memory counters without sensitive data', async (t) => {
   const f = await fixture(t, async (request) => {
-    const body = (await request.json()) as { prompt?: string };
-    if (body.prompt?.includes('fail')) {
+    const raw = await request.text();
+    if (raw.includes('stats fail probe')) {
       return jsonResponse({ error: { code: 'RateLimit', message: 'Slow down' } }, { status: 429 });
     }
     return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
@@ -506,7 +524,7 @@ test('setup registers azure-image-stats reporting in-memory counters without sen
   await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
   assert.equal(commands.length, 1);
   assert.equal(commands[0].name, 'azure-image-stats');
-  assert.equal(commands[0].description, 'Show azure-image generation statistics');
+  assert.equal(commands[0].description, 'Show azure-image statistics');
   const runStats = () =>
     commands[0].execute({
       sessionID: 'test-session',
@@ -520,30 +538,208 @@ test('setup registers azure-image-stats reporting in-memory counters without sen
   assert.equal(synthetic[0].sessionID, 'test-session');
   assert.match(synthetic[0].text, /\*\*azure-image stats\*\* \(since last plugin reload\)/u);
   assert.match(synthetic[0].text, /deployment: stats deployment/u);
-  assert.match(synthetic[0].text, /calls: 0 — generated 0 \(avg 0ms\) · failed 0/u);
+  assert.match(synthetic[0].text, /calls: 0 \(generate 0, edit 0\) — generated 0 \(avg 0ms\) · failed 0/u);
   assert.match(synthetic[0].text, /failures by reason: none/u);
   assert.match(synthetic[0].text, /last generated: none/u);
 
   await runTool(tools[0], { prompt: 'stats probe prompt', filename: 'stats-probe' });
   await assert.rejects(runTool(tools[0], { prompt: 'stats fail probe' }));
+  await writeFile(join(f.directory, 'stats-input.png'), png);
+  await runTool(tools[1], { prompt: 'edit stats probe', images: ['stats-input.png'], filename: 'stats-edit' });
 
   await runStats();
   assert.equal(synthetic.length, 2);
   const text = synthetic[1].text;
-  assert.match(text, /calls: 2 — generated 1 \(avg \d+ms\) · failed 1/u);
-  assert.match(text, new RegExp(`images: 1 · ${png.length} bytes · formats: png ×1`, 'u'));
+  assert.match(text, /calls: 3 \(generate 2, edit 1\) — generated 2 \(avg \d+ms\) · failed 1/u);
+  assert.match(text, new RegExp(`images: 2 · ${png.length * 2} bytes · formats: png ×2`, 'u'));
   assert.match(text, /failures by reason: azure-error ×1/u);
   assert.match(text, /azure errors: 429 RateLimit ×1/u);
-  assert.match(text, /last generated: \d{4}-\d{2}-\d{2}T[^\s]+ · stats-probe-[^\s]+\.png/u);
+  assert.match(text, /last generated: \d{4}-\d{2}-\d{2}T[^\s]+ · stats-edit-[^\s]+\.png/u);
   for (const sensitive of [
     'stats-key',
     'stats probe prompt',
     'stats fail probe',
+    'edit stats probe',
     'Slow down',
     png.toString('base64'),
   ]) {
     assert.ok(!text.includes(sensitive));
   }
   // Last-generated files are basenames only, never full paths.
+  assert.ok(!text.includes(f.directory));
+});
+
+test('edit sends multipart image parts to the edits endpoint and saves results', async (t) => {
+  const f = await fixture(t, async (request) => {
+    assert.equal(new URL(request.url).pathname, '/openai/deployments/test%20deployment/images/edits');
+    assert.equal(new URL(request.url).searchParams.get('api-version'), '2025-04-01-preview');
+    assert.equal(request.headers.get('api-key'), 'test-key');
+    assert.match(request.headers.get('content-type') ?? '', /^multipart\/form-data;/u);
+    const form = await request.formData();
+    assert.equal(form.get('model'), null);
+    assert.equal(form.get('prompt'), 'edit probe');
+    assert.equal(form.get('n'), '1');
+    assert.equal(form.get('size'), '1024x1024');
+    assert.equal(form.get('quality'), 'low');
+    assert.equal(form.get('input_fidelity'), 'high');
+    const images = form.getAll('image[]').filter((value): value is File => value instanceof File);
+    assert.equal(images.length, 2);
+    assert.deepEqual(
+      images.map((image) => image.name),
+      ['input.png', 'photo.jpg'],
+    );
+    assert.deepEqual(
+      images.map((image) => image.type),
+      ['image/png', 'image/jpeg'],
+    );
+    assert.deepEqual(Buffer.from(await images[0].arrayBuffer()), png);
+    assert.deepEqual(Buffer.from(await images[1].arrayBuffer()), jpeg);
+    const mask = form.get('mask');
+    assert.ok(mask instanceof File);
+    assert.equal(mask.name, 'mask.png');
+    assert.deepEqual(Buffer.from(await mask.arrayBuffer()), png);
+    return jsonResponse({ data: [{ b64_json: png.toString('base64'), revised_prompt: 'edited' }] });
+  });
+  await writeFile(join(f.directory, 'input.png'), png);
+  await writeFile(join(f.directory, 'photo.jpg'), jpeg);
+  await writeFile(join(f.directory, 'mask.png'), png);
+  const result = await f.runEdit({
+    prompt: 'edit probe',
+    images: ['input.png', 'photo.jpg'],
+    mask: 'mask.png',
+    quality: 'low',
+    input_fidelity: 'high',
+    filename: 'edited',
+  });
+  assert.ok(result.output.files[0].startsWith(`${f.directory}/generated-images/edited-`));
+  assert.ok(result.output.files[0].endsWith('.png'));
+  assert.deepEqual(await readFile(result.output.files[0]), png);
+  assert.equal(result.output.revised_prompt, 'edited');
+  assert.match(result.content[0].type === 'text' ? result.content[0].text : '', /^Edited 1 image:/u);
+});
+
+test('v1 edit endpoint sends the deployment as the multipart model field', async (t) => {
+  const f = await fixture(t, async (request) => {
+    assert.equal(new URL(request.url).pathname, '/openai/v1/images/edits');
+    assert.equal(new URL(request.url).searchParams.get('api-version'), 'preview');
+    const form = await request.formData();
+    assert.equal(form.get('model'), 'custom');
+    assert.equal(form.getAll('image[]').length, 1);
+    return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+  });
+  await writeFile(join(f.directory, 'input.png'), png);
+  const editTool = createEditTool(
+    { endpoint: `${f.baseUrl}/openai/v1/`, apiKey: 'test-key', deployment: 'custom', logPath: false },
+    f.directory,
+  )!;
+  const result = await runEditTool(editTool, { prompt: 'v1 edit', images: ['input.png'] });
+  assert.ok(result.output.files[0].endsWith('.png'));
+});
+
+test('invalid edit inputs fail before an HTTP request', async (t) => {
+  let requests = 0;
+  const f = await fixture(t, () => {
+    requests++;
+    return jsonResponse({});
+  });
+  await writeFile(join(f.directory, 'input.png'), png);
+  await writeFile(join(f.directory, 'input.webp'), webp);
+  await writeFile(join(f.directory, 'photo.jpg'), jpeg);
+  await writeFile(join(f.directory, 'notes.txt'), 'not an image');
+
+  await assert.rejects(f.runEdit({ prompt: 'edit', images: [] }));
+  await assert.rejects(f.runEdit({ prompt: 'edit', images: Array.from({ length: 17 }, () => 'input.png') }));
+  await assert.rejects(
+    f.runEdit({ prompt: 'edit', images: ['missing.png'] }),
+    /Invalid image input: could not read images\[0\] \(missing\.png\)/u,
+  );
+  await assert.rejects(f.runEdit({ prompt: 'edit', images: ['input.webp'] }), /not a supported PNG or JPEG image/u);
+  await assert.rejects(f.runEdit({ prompt: 'edit', images: ['notes.txt'] }), /not a supported PNG or JPEG image/u);
+  await assert.rejects(
+    f.runEdit({ prompt: 'edit', images: ['photo.jpg'], mask: 'photo.jpg' }),
+    /Invalid image input: mask must be a PNG image/u,
+  );
+  await assert.rejects(
+    f.runEdit({ prompt: 'edit', images: ['input.png'], background: 'transparent', output_format: 'jpeg' }),
+    /Transparent backgrounds require output_format: "png"/u,
+  );
+  await assert.rejects(
+    f.runEdit({ prompt: 'edit', images: ['input.png'], output_format: 'png', output_compression: 50 }),
+    /output_compression requires output_format: "jpeg"/u,
+  );
+  assert.equal(requests, 0);
+});
+
+test('edit logs metadata-only results with operation and input basenames', async (t) => {
+  const logDirectory = await mkdtemp(join(tmpdir(), 'opencode-azure-image-edit-log-'));
+  t.after(async () => {
+    await rm(logDirectory, { recursive: true, force: true });
+  });
+  const logPath = join(logDirectory, 'azure-image.jsonl');
+  const f = await fixture(
+    t,
+    async (request) => {
+      const raw = await request.text();
+      if (raw.includes('edit fail probe')) {
+        return jsonResponse({ error: { code: 'RateLimit', message: 'Slow down' } }, { status: 429 });
+      }
+      return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+    },
+    { logPath },
+  );
+  await writeFile(join(f.directory, 'input.png'), png);
+  await writeFile(join(f.directory, 'mask.png'), png);
+  await f.runEdit({
+    prompt: 'edit log probe',
+    images: ['input.png'],
+    mask: 'mask.png',
+    input_fidelity: 'high',
+    quality: 'low',
+    filename: 'logged-edit',
+  });
+  await assert.rejects(f.runEdit({ prompt: 'edit fail probe', images: ['input.png'] }));
+
+  const text = await readFile(logPath, 'utf8');
+  const entries = text
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(entries.length, 2);
+  const [generated, failed] = entries;
+  assert.equal(generated.event, 'generated');
+  assert.equal(generated.operation, 'edit');
+  assert.equal(generated.deployment, 'test deployment');
+  assert.equal(generated.endpoint, f.baseUrl);
+  assert.equal(generated.apiVersion, '2025-04-01-preview');
+  assert.equal(generated.quality, 'low');
+  assert.equal(generated.inputFidelity, 'high');
+  assert.deepEqual(generated.inputImages, ['input.png']);
+  assert.deepEqual(generated.inputFormats, ['png']);
+  assert.equal(generated.mask, 'mask.png');
+  assert.deepEqual(generated.formats, ['png']);
+  assert.equal((generated.files as string[]).length, 1);
+  assert.ok((generated.files as string[])[0].startsWith('logged-edit-'));
+  assert.ok(!(generated.files as string[])[0].includes('/'));
+  assert.equal(generated.totalBytes, png.length);
+  assert.deepEqual(Object.keys(failed).sort(), [
+    'azureCode',
+    'azureStatus',
+    'deployment',
+    'durationMs',
+    'event',
+    'inputFormats',
+    'inputImages',
+    'operation',
+    'reason',
+    'time',
+  ]);
+  assert.equal(failed.event, 'failed');
+  assert.equal(failed.operation, 'edit');
+  assert.equal(failed.reason, 'azure-error');
+  assert.equal(failed.azureStatus, 429);
+  assert.equal(failed.azureCode, 'RateLimit');
+  for (const sensitive of ['test-key', 'edit log probe', 'edit fail probe', 'Slow down', png.toString('base64')]) {
+    assert.ok(!text.includes(sensitive));
+  }
   assert.ok(!text.includes(f.directory));
 });
