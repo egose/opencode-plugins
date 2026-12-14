@@ -88,23 +88,40 @@ const decodeResponse = Schema.decodeUnknownOption(
 export default Plugin.define({
   id: 'azure-image',
   setup: async (ctx) => {
-    const tool = createTool(ctx.options, ctx.location.directory);
-    if (!tool) return;
+    const created = createToolWithStats(ctx.options, ctx.location.directory);
+    if (!created) return;
+    const { tool, formatStats } = created;
     await ctx.tool.transform((tools) => {
       tools.add(tool);
+    });
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: 'azure-image-stats',
+        description: 'Show azure-image generation statistics',
+        execute: async ({ sessionID }) => {
+          await ctx.session.synthetic({ sessionID, text: formatStats() });
+        },
+      });
     });
   },
 });
 
 export function createTool(options: unknown, directory: string) {
+  return createToolWithStats(options, directory)?.tool;
+}
+
+// The tool and its in-memory statistics share one closure so /azure-image-stats
+// reports exactly the calls this instance has handled since it loaded.
+function createToolWithStats(options: unknown, directory: string) {
   // A disabled plugin loads as a no-op: no tool is created and no other
   // option or credential validation runs, so its config can stay in place.
   if (isDisabled(options)) return undefined;
   const configured = Schema.decodeUnknownSync(Options)(options ?? {});
   // Fail plugin load before registration when Azure configuration is unresolved or invalid.
-  requireConfig(configured);
+  const resolvedConfig = requireConfig(configured);
   const log = createMetadataLogger(configured.logPath ?? defaultLogPath());
-  return {
+  const stats = createStats();
+  const tool = {
     name: 'azure_imagegen',
     description:
       'Generate and save images with Azure OpenAI GPT-image deployments (images/generations). Requires AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_IMAGE_DEPLOYMENT env vars, or equivalent plugin options. Supports image size, quality, transparency, PNG/JPEG output, and batches of 1–10 images.',
@@ -112,6 +129,7 @@ export function createTool(options: unknown, directory: string) {
     output: Output,
     execute: async (input: typeof Input.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) => {
       const startedAt = Date.now();
+      stats.calls++;
       let deployment: string | undefined;
       try {
         const config = requireConfig(configured);
@@ -161,6 +179,15 @@ export function createTool(options: unknown, directory: string) {
         );
         const files = saved.map((image) => image.file);
         const revised = [...items].reverse().find((item) => item.revised_prompt)?.revised_prompt;
+        const totalBytes = images.reduce((total, image) => total + image.bytes.length, 0);
+        const durationMs = Date.now() - startedAt;
+        stats.generated++;
+        stats.generatedMs += durationMs;
+        stats.images += images.length;
+        stats.totalBytes += totalBytes;
+        for (const image of images) bumpCount(stats.formats, image.format.ext);
+        stats.lastFiles = files.map((file) => path.basename(file));
+        stats.lastGeneratedAt = new Date().toISOString();
 
         log({
           event: 'generated',
@@ -174,8 +201,8 @@ export function createTool(options: unknown, directory: string) {
           n: images.length,
           formats: images.map((image) => image.format.ext),
           files: files.map((file) => path.basename(file)),
-          totalBytes: images.reduce((total, image) => total + image.bytes.length, 0),
-          durationMs: Date.now() - startedAt,
+          totalBytes,
+          durationMs,
         });
         return {
           output: { files, ...(revised ? { revised_prompt: revised } : {}) },
@@ -188,16 +215,29 @@ export function createTool(options: unknown, directory: string) {
           ],
         };
       } catch (error) {
+        const durationMs = Date.now() - startedAt;
+        const fields = failureFields(error, toolCtx.signal);
+        stats.failed++;
+        bumpCount(stats.failureReasons, typeof fields.reason === 'string' ? fields.reason : 'unexpected');
+        if (typeof fields.azureStatus === 'number') {
+          bumpCount(
+            stats.azureErrors,
+            typeof fields.azureCode === 'string'
+              ? `${fields.azureStatus} ${fields.azureCode}`
+              : `${fields.azureStatus}`,
+          );
+        }
         log({
           event: 'failed',
           deployment,
-          ...failureFields(error, toolCtx.signal),
-          durationMs: Date.now() - startedAt,
+          ...fields,
+          durationMs,
         });
         throw error;
       }
     },
   };
+  return { tool, formatStats: () => formatImageStats(stats, resolvedConfig) };
 }
 
 function isDisabled(options: unknown): boolean {
@@ -247,6 +287,63 @@ function failureFields(error: unknown, signal: AbortSignal): Record<string, unkn
   }
   if (/^(Transparent backgrounds|output_compression)/u.test(message)) return { reason: 'invalid-input' };
   return { reason: 'unexpected' };
+}
+
+// In-memory counters behind /azure-image-stats. Like the JSONL metadata log,
+// they never hold prompts, keys, image bytes, or Azure error text.
+interface ImageStats {
+  calls: number;
+  generated: number;
+  failed: number;
+  generatedMs: number;
+  images: number;
+  totalBytes: number;
+  formats: Map<string, number>;
+  failureReasons: Map<string, number>;
+  azureErrors: Map<string, number>;
+  lastFiles: string[];
+  lastGeneratedAt?: string;
+}
+
+function createStats(): ImageStats {
+  return {
+    calls: 0,
+    generated: 0,
+    failed: 0,
+    generatedMs: 0,
+    images: 0,
+    totalBytes: 0,
+    formats: new Map(),
+    failureReasons: new Map(),
+    azureErrors: new Map(),
+    lastFiles: [],
+  };
+}
+
+function bumpCount(counts: Map<string, number>, key: string): void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+function formatCounts(counts: Map<string, number>): string {
+  return (
+    [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([key, count]) => `${key} ×${count}`)
+      .join(', ') || 'none'
+  );
+}
+
+function formatImageStats(stats: ImageStats, config: ReturnType<typeof requireConfig>): string {
+  const avgGenerated = stats.generated > 0 ? Math.round(stats.generatedMs / stats.generated) : 0;
+  return [
+    '**azure-image stats** (since last plugin reload)',
+    `deployment: ${config.deployment} · endpoint: ${parseEndpoint(config.endpoint).origin}`,
+    `calls: ${stats.calls} — generated ${stats.generated} (avg ${avgGenerated}ms) · failed ${stats.failed}`,
+    `images: ${stats.images} · ${stats.totalBytes} bytes · formats: ${formatCounts(stats.formats)}`,
+    `failures by reason: ${formatCounts(stats.failureReasons)}`,
+    `azure errors: ${formatCounts(stats.azureErrors)}`,
+    `last generated: ${stats.lastGeneratedAt ? `${stats.lastGeneratedAt} · ${stats.lastFiles.join(', ')}` : 'none'}`,
+  ].join('\n');
 }
 
 function requireConfig(options: typeof Options.Type) {

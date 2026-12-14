@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Schema } from 'effect';
+import type { CommandDefinition, CommandInvocation } from '@opencode/plugin/promise/command';
 import plugin, { createTool } from '../src/index.ts';
 
 const png = Buffer.from(
@@ -259,6 +260,7 @@ test('setup registers azure_imagegen from ctx.options and ctx.location.directory
     return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
   });
   const tools: Tool[] = [];
+  const commands: CommandDefinition[] = [];
   const context = {
     options: { endpoint: f.baseUrl, apiKey: 'setup-key', deployment: 'setup deployment' },
     location: { directory: f.directory },
@@ -268,11 +270,22 @@ test('setup registers azure_imagegen from ctx.options and ctx.location.directory
         return { dispose: async () => {} };
       },
     },
+    command: {
+      async transform(callback: (editor: { add(command: CommandDefinition): void }) => void) {
+        callback({ add: (command) => commands.push(command) });
+        return { dispose: async () => {} };
+      },
+    },
+    session: {
+      async synthetic() {},
+    },
   };
   await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
   assert.equal(plugin.id, 'azure-image');
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, 'azure_imagegen');
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].name, 'azure-image-stats');
   const result = await runTool(tools[0], { prompt: 'from setup' });
   assert.equal(seenPath, '/openai/deployments/setup%20deployment/images/generations');
   assert.equal(seenApiKey, 'setup-key');
@@ -317,6 +330,7 @@ test('missing or invalid configuration fails at creation time, before registrati
     /must use HTTP or HTTPS/,
   );
   const tools: Tool[] = [];
+  const commands: CommandDefinition[] = [];
   const context = {
     options: {},
     location: { directory: f.directory },
@@ -326,11 +340,21 @@ test('missing or invalid configuration fails at creation time, before registrati
         return { dispose: async () => {} };
       },
     },
+    command: {
+      async transform(callback: (editor: { add(command: CommandDefinition): void }) => void) {
+        callback({ add: (command) => commands.push(command) });
+        return { dispose: async () => {} };
+      },
+    },
+    session: {
+      async synthetic() {},
+    },
   };
   await assert.rejects(async () => {
     await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
   }, /Missing Azure endpoint/);
   assert.equal(tools.length, 0);
+  assert.equal(commands.length, 0);
   assert.equal(requests, 0);
 });
 
@@ -343,6 +367,7 @@ test('enabled: false loads as a no-op without configuration validation or regist
   assert.throws(() => createTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
 
   const tools: Tool[] = [];
+  const commands: CommandDefinition[] = [];
   const context = {
     options: { enabled: false },
     location: { directory: f.directory },
@@ -352,14 +377,26 @@ test('enabled: false loads as a no-op without configuration validation or regist
         return { dispose: async () => {} };
       },
     },
+    command: {
+      async transform(callback: (editor: { add(command: CommandDefinition): void }) => void) {
+        callback({ add: (command) => commands.push(command) });
+        return { dispose: async () => {} };
+      },
+    },
+    session: {
+      async synthetic() {},
+    },
   };
   await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
   assert.equal(tools.length, 0);
+  assert.equal(commands.length, 0);
 
   const enabledContext = { ...context, options: { enabled: true, endpoint: f.baseUrl, apiKey: 'k', deployment: 'd' } };
   await plugin.setup(enabledContext as unknown as Parameters<typeof plugin.setup>[0]);
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, 'azure_imagegen');
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].name, 'azure-image-stats');
 });
 
 test('generation logs metadata-only results and logPath options control the destination', async (t) => {
@@ -432,4 +469,81 @@ test('generation logs metadata-only results and logPath options control the dest
   const silent = await fixture(t, () => jsonResponse({ data: [{ b64_json: png.toString('base64') }] }));
   await silent.run({ prompt: 'quiet' });
   await assert.rejects(readFile(join(xdgDirectory, 'opencode', 'azure-image.jsonl'), 'utf8'));
+});
+
+test('setup registers azure-image-stats reporting in-memory counters without sensitive data', async (t) => {
+  const f = await fixture(t, async (request) => {
+    const body = (await request.json()) as { prompt?: string };
+    if (body.prompt?.includes('fail')) {
+      return jsonResponse({ error: { code: 'RateLimit', message: 'Slow down' } }, { status: 429 });
+    }
+    return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+  });
+  const tools: Tool[] = [];
+  const commands: CommandDefinition[] = [];
+  const synthetic: Array<{ sessionID: string; text: string }> = [];
+  const context = {
+    options: { endpoint: f.baseUrl, apiKey: 'stats-key', deployment: 'stats deployment', logPath: false },
+    location: { directory: f.directory },
+    tool: {
+      async transform(callback: (editor: { add(tool: Tool): void }) => void) {
+        callback({ add: (tool) => tools.push(tool) });
+        return { dispose: async () => {} };
+      },
+    },
+    command: {
+      async transform(callback: (editor: { add(command: CommandDefinition): void }) => void) {
+        callback({ add: (command) => commands.push(command) });
+        return { dispose: async () => {} };
+      },
+    },
+    session: {
+      async synthetic(input: { sessionID: string; text: string }) {
+        synthetic.push(input);
+      },
+    },
+  };
+  await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].name, 'azure-image-stats');
+  assert.equal(commands[0].description, 'Show azure-image generation statistics');
+  const runStats = () =>
+    commands[0].execute({
+      sessionID: 'test-session',
+      prompt: { text: '' },
+      delivery: 'queue',
+    } as CommandInvocation);
+
+  // Zero state before any generation.
+  await runStats();
+  assert.equal(synthetic.length, 1);
+  assert.equal(synthetic[0].sessionID, 'test-session');
+  assert.match(synthetic[0].text, /\*\*azure-image stats\*\* \(since last plugin reload\)/u);
+  assert.match(synthetic[0].text, /deployment: stats deployment/u);
+  assert.match(synthetic[0].text, /calls: 0 — generated 0 \(avg 0ms\) · failed 0/u);
+  assert.match(synthetic[0].text, /failures by reason: none/u);
+  assert.match(synthetic[0].text, /last generated: none/u);
+
+  await runTool(tools[0], { prompt: 'stats probe prompt', filename: 'stats-probe' });
+  await assert.rejects(runTool(tools[0], { prompt: 'stats fail probe' }));
+
+  await runStats();
+  assert.equal(synthetic.length, 2);
+  const text = synthetic[1].text;
+  assert.match(text, /calls: 2 — generated 1 \(avg \d+ms\) · failed 1/u);
+  assert.match(text, new RegExp(`images: 1 · ${png.length} bytes · formats: png ×1`, 'u'));
+  assert.match(text, /failures by reason: azure-error ×1/u);
+  assert.match(text, /azure errors: 429 RateLimit ×1/u);
+  assert.match(text, /last generated: \d{4}-\d{2}-\d{2}T[^\s]+ · stats-probe-[^\s]+\.png/u);
+  for (const sensitive of [
+    'stats-key',
+    'stats probe prompt',
+    'stats fail probe',
+    'Slow down',
+    png.toString('base64'),
+  ]) {
+    assert.ok(!text.includes(sensitive));
+  }
+  // Last-generated files are basenames only, never full paths.
+  assert.ok(!text.includes(f.directory));
 });
