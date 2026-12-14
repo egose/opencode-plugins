@@ -2,7 +2,7 @@ import { Plugin } from '@opencode/plugin';
 import type { ToolContext } from '@opencode/plugin/promise/tool';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { Option, Schema } from 'effect';
@@ -25,44 +25,88 @@ const Options = Schema.Struct({
   logPath: Schema.optional(Schema.Union([NonBlankString, Schema.Literal(false)])),
 });
 
+const SizeOption = Schema.optional(Schema.String.check(Schema.isPattern(/^(?:auto|[1-9]\d*x[1-9]\d*)$/u))).annotate({
+  description:
+    'Image size, e.g. "1024x1024", "1536x1024", "1024x1536", or "auto". Supported dimensions depend on the deployment. Defaults to "1024x1024".',
+});
+const CountOption = Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))).annotate({
+  description: 'Number of images to generate, from 1 to 10. Defaults to 1.',
+});
+const QualityOption = Schema.optional(Schema.Literals(['auto', 'low', 'medium', 'high', 'xhigh', 'max'])).annotate({
+  description:
+    'GPT-image quality. Most deployments support "low", "medium", and "high"; other values depend on the model. Omit to use the Azure default.',
+});
+const BackgroundOption = Schema.optional(Schema.Literals(['auto', 'transparent'])).annotate({
+  description: 'Image background. Transparent backgrounds require PNG output and a supporting deployment.',
+});
+const OutputFormatOption = Schema.optional(Schema.Literals(['png', 'jpeg'])).annotate({
+  description: 'Output image format for GPT-image deployments: "png" or "jpeg". Azure defaults to PNG.',
+});
+const OutputCompressionOption = Schema.optional(
+  Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+).annotate({
+  description: 'Compression setting from 0 to 100. Requires output_format: "jpeg".',
+});
+const OutputDirOption = Schema.optional(NonBlankString).annotate({
+  description:
+    'Directory to save images: an absolute path or a path relative to the current session location. Defaults to "generated-images".',
+});
+const FilenameOption = Schema.optional(
+  NonBlankString.check(Schema.isPattern(/^[^/\\\u0000-\u001f]+$/u), Schema.isMaxLength(120)),
+).annotate({
+  description:
+    'Filename prefix, without directory separators (at most 120 characters). A timestamp and unique suffix are added; existing files are never overwritten.',
+});
+
 const Input = Schema.Struct({
   prompt: NonBlankString.annotate({ description: 'Text description of the image to generate' }),
-  size: Schema.optional(Schema.String.check(Schema.isPattern(/^(?:auto|[1-9]\d*x[1-9]\d*)$/u))).annotate({
+  size: SizeOption,
+  n: CountOption,
+  quality: QualityOption,
+  background: BackgroundOption,
+  output_format: OutputFormatOption,
+  output_compression: OutputCompressionOption,
+  outputDir: OutputDirOption,
+  filename: FilenameOption,
+});
+
+const EditInput = Schema.Struct({
+  prompt: NonBlankString.annotate({
+    description: 'Text instruction describing how to edit the input image(s)',
+  }),
+  images: Schema.Array(NonBlankString).check(Schema.isMinLength(1), Schema.isMaxLength(16)).annotate({
     description:
-      'Image size, e.g. "1024x1024", "1536x1024", "1024x1536", or "auto". Supported dimensions depend on the deployment. Defaults to "1024x1024".',
+      'Local PNG or JPEG image paths to edit (1 to 16 images, each under 50 MB): absolute paths, or paths relative to the current session location.',
   }),
-  n: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))).annotate({
-    description: 'Number of images to generate, from 1 to 10. Defaults to 1.',
-  }),
-  quality: Schema.optional(Schema.Literals(['auto', 'low', 'medium', 'high', 'xhigh', 'max'])).annotate({
+  mask: Schema.optional(NonBlankString).annotate({
     description:
-      'GPT-image quality. Most deployments support "low", "medium", and "high"; other values depend on the model. Omit to use the Azure default.',
+      'Optional local PNG mask path (under 4 MB, same dimensions as the first input image). Fully transparent pixels indicate the areas to edit.',
   }),
-  background: Schema.optional(Schema.Literals(['auto', 'transparent'])).annotate({
-    description: 'Image background. Transparent backgrounds require PNG output and a supporting deployment.',
-  }),
-  output_format: Schema.optional(Schema.Literals(['png', 'jpeg'])).annotate({
-    description: 'Output image format for GPT-image deployments: "png" or "jpeg". Azure defaults to PNG.',
-  }),
-  output_compression: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))).annotate({
-    description: 'Compression setting from 0 to 100. Requires output_format: "jpeg".',
-  }),
-  outputDir: Schema.optional(NonBlankString).annotate({
+  size: SizeOption,
+  n: CountOption,
+  quality: QualityOption,
+  input_fidelity: Schema.optional(Schema.Literals(['low', 'high'])).annotate({
     description:
-      'Directory to save images: an absolute path or a path relative to the current session location. Defaults to "generated-images".',
+      'How strongly the model preserves the input images\' style and features (especially faces): "low" (Azure default) or "high". Not supported by every deployment.',
   }),
-  filename: Schema.optional(
-    NonBlankString.check(Schema.isPattern(/^[^/\\\u0000-\u001f]+$/u), Schema.isMaxLength(120)),
-  ).annotate({
-    description:
-      'Filename prefix, without directory separators (at most 120 characters). A timestamp and unique suffix are added; existing files are never overwritten.',
-  }),
+  background: BackgroundOption,
+  output_format: OutputFormatOption,
+  output_compression: OutputCompressionOption,
+  outputDir: OutputDirOption,
+  filename: FilenameOption,
 });
 
 const Output = Schema.Struct({
   files: Schema.Array(Schema.String),
   revised_prompt: Schema.optional(Schema.String),
 });
+
+interface PreparedImageRequest {
+  url: URL;
+  body: string | FormData;
+  headers: Record<string, string>;
+  logFields: Record<string, unknown>;
+}
 
 const AzureError = Schema.Struct({
   code: Schema.optional(Schema.String),
@@ -88,16 +132,17 @@ const decodeResponse = Schema.decodeUnknownOption(
 export default Plugin.define({
   id: 'azure-image',
   setup: async (ctx) => {
-    const created = createToolWithStats(ctx.options, ctx.location.directory);
+    const created = createToolsWithStats(ctx.options, ctx.location.directory);
     if (!created) return;
-    const { tool, formatStats } = created;
-    await ctx.tool.transform((tools) => {
-      tools.add(tool);
+    const { generateTool, editTool, formatStats } = created;
+    await ctx.tool.transform((editor) => {
+      editor.add(generateTool);
+      editor.add(editTool);
     });
     await ctx.command.transform((editor) => {
       editor.add({
         name: 'azure-image-stats',
-        description: 'Show azure-image generation statistics',
+        description: 'Show azure-image statistics',
         execute: async ({ sessionID }) => {
           await ctx.session.synthetic({ sessionID, text: formatStats() });
         },
@@ -107,12 +152,17 @@ export default Plugin.define({
 });
 
 export function createTool(options: unknown, directory: string) {
-  return createToolWithStats(options, directory)?.tool;
+  return createToolsWithStats(options, directory)?.generateTool;
 }
 
-// The tool and its in-memory statistics share one closure so /azure-image-stats
-// reports exactly the calls this instance has handled since it loaded.
-function createToolWithStats(options: unknown, directory: string) {
+export function createEditTool(options: unknown, directory: string) {
+  return createToolsWithStats(options, directory)?.editTool;
+}
+
+// Both tools and their in-memory statistics share one closure so
+// /azure-image-stats reports exactly the calls this instance has handled
+// since it loaded.
+function createToolsWithStats(options: unknown, directory: string) {
   // A disabled plugin loads as a no-op: no tool is created and no other
   // option or credential validation runs, so its config can stay in place.
   if (isDisabled(options)) return undefined;
@@ -121,123 +171,185 @@ function createToolWithStats(options: unknown, directory: string) {
   const resolvedConfig = requireConfig(configured);
   const log = createMetadataLogger(configured.logPath ?? defaultLogPath());
   const stats = createStats();
-  const tool = {
+
+  async function executeImageOperation<
+    TInput extends { prompt: string; size?: string; quality?: string; outputDir?: string; filename?: string },
+  >(args: {
+    kind: 'generate' | 'edit';
+    input: TInput;
+    toolCtx: Pick<ToolContext, 'signal' | 'progress'>;
+    prepare: (
+      config: ReturnType<typeof requireConfig>,
+      signal: AbortSignal,
+    ) => PreparedImageRequest | Promise<PreparedImageRequest>;
+  }) {
+    const { kind, input, toolCtx, prepare } = args;
+    const startedAt = Date.now();
+    stats.calls++;
+    if (kind === 'generate') stats.generateCalls++;
+    else stats.editCalls++;
+    let deployment: string | undefined;
+    let prepared: PreparedImageRequest | undefined;
+    try {
+      const config = requireConfig(configured);
+      deployment = config.deployment;
+      const signal = AbortSignal.any([toolCtx.signal, AbortSignal.timeout(config.timeoutMs)]);
+      signal.throwIfAborted();
+      prepared = await prepare(config, signal);
+      await toolCtx.progress({
+        title: kind === 'edit' ? 'Editing images with Azure' : 'Generating images with Azure',
+      });
+
+      const items = await readResponse(
+        await fetch(prepared.url, {
+          method: 'POST',
+          headers: { 'api-key': config.apiKey, ...prepared.headers },
+          body: prepared.body,
+          signal,
+        }),
+      );
+      const images = await Promise.all(
+        items.map(async (item) => {
+          const bytes = await readImage(item, signal);
+          return { bytes, format: imageFormat(bytes) };
+        }),
+      );
+
+      signal.throwIfAborted();
+      await toolCtx.progress({ title: 'Saving generated images' });
+      const outDir = path.resolve(directory, input.outputDir ?? 'generated-images');
+      await mkdir(outDir, { recursive: true });
+      const prefix = `${input.filename ?? slugify(input.prompt)}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+      const saved = await Promise.all(
+        images.map(async (image, index) => {
+          const file = path.join(outDir, `${prefix}${images.length === 1 ? '' : `-${index + 1}`}.${image.format.ext}`);
+          await writeFile(file, image.bytes, { flag: 'wx', signal });
+          return {
+            file,
+            content: {
+              type: 'file' as const,
+              uri: `data:${image.format.mime};base64,${image.bytes.toString('base64')}`,
+              mime: image.format.mime,
+              name: file,
+            },
+          };
+        }),
+      );
+      const files = saved.map((image) => image.file);
+      const revised = [...items].reverse().find((item) => item.revised_prompt)?.revised_prompt;
+      const totalBytes = images.reduce((total, image) => total + image.bytes.length, 0);
+      const durationMs = Date.now() - startedAt;
+      stats.generated++;
+      stats.generatedMs += durationMs;
+      stats.images += images.length;
+      stats.totalBytes += totalBytes;
+      for (const image of images) bumpCount(stats.formats, image.format.ext);
+      stats.lastFiles = files.map((file) => path.basename(file));
+      stats.lastGeneratedAt = new Date().toISOString();
+
+      log({
+        event: 'generated',
+        ...(kind === 'edit' ? { operation: 'edit' } : {}),
+        deployment: config.deployment,
+        endpoint: prepared.url.origin,
+        apiVersion: prepared.url.searchParams.get('api-version') ?? undefined,
+        size: input.size ?? DEFAULT_SIZE,
+        quality: input.quality,
+        ...prepared.logFields,
+        n: images.length,
+        formats: images.map((image) => image.format.ext),
+        files: files.map((file) => path.basename(file)),
+        totalBytes,
+        durationMs,
+      });
+      return {
+        output: { files, ...(revised ? { revised_prompt: revised } : {}) },
+        content: [
+          {
+            type: 'text' as const,
+            text: `${kind === 'edit' ? 'Edited' : 'Generated'} ${files.length} image${files.length === 1 ? '' : 's'}:\n${files.join('\n')}${revised ? `\n\nRevised prompt: ${revised}` : ''}`,
+          },
+          ...saved.map((image) => image.content),
+        ],
+      };
+    } catch (error) {
+      const durationMs = Date.now() - startedAt;
+      const fields = failureFields(error, toolCtx.signal);
+      stats.failed++;
+      bumpCount(stats.failureReasons, typeof fields.reason === 'string' ? fields.reason : 'unexpected');
+      if (typeof fields.azureStatus === 'number') {
+        bumpCount(
+          stats.azureErrors,
+          typeof fields.azureCode === 'string' ? `${fields.azureStatus} ${fields.azureCode}` : `${fields.azureStatus}`,
+        );
+      }
+      log({
+        event: 'failed',
+        ...(kind === 'edit' ? { operation: 'edit', ...prepared?.logFields } : {}),
+        deployment,
+        ...fields,
+        durationMs,
+      });
+      throw error;
+    }
+  }
+
+  const generateTool = {
     name: 'azure_imagegen',
     description:
       'Generate and save images with Azure OpenAI GPT-image deployments (images/generations). Requires AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_IMAGE_DEPLOYMENT env vars, or equivalent plugin options. Supports image size, quality, transparency, PNG/JPEG output, and batches of 1–10 images.',
     input: Input,
     output: Output,
-    execute: async (input: typeof Input.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) => {
-      const startedAt = Date.now();
-      stats.calls++;
-      let deployment: string | undefined;
-      try {
-        const config = requireConfig(configured);
-        deployment = config.deployment;
-        const request = generationRequest(config, input);
-        const signal = AbortSignal.any([toolCtx.signal, AbortSignal.timeout(config.timeoutMs)]);
-        signal.throwIfAborted();
-        await toolCtx.progress({ title: 'Generating images with Azure' });
-
-        const items = await readResponse(
-          await fetch(request.url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'api-key': config.apiKey },
+    execute: async (input: typeof Input.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) =>
+      executeImageOperation({
+        kind: 'generate',
+        input,
+        toolCtx,
+        prepare: (config) => {
+          const request = generationRequest(config, input);
+          return {
+            url: request.url,
             body: JSON.stringify(request.body),
-            signal,
-          }),
-        );
-        const images = await Promise.all(
-          items.map(async (item) => {
-            const bytes = await readImage(item, signal);
-            return { bytes, format: imageFormat(bytes) };
-          }),
-        );
-
-        signal.throwIfAborted();
-        await toolCtx.progress({ title: 'Saving generated images' });
-        const outDir = path.resolve(directory, input.outputDir ?? 'generated-images');
-        await mkdir(outDir, { recursive: true });
-        const prefix = `${input.filename ?? slugify(input.prompt)}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
-        const saved = await Promise.all(
-          images.map(async (image, index) => {
-            const file = path.join(
-              outDir,
-              `${prefix}${images.length === 1 ? '' : `-${index + 1}`}.${image.format.ext}`,
-            );
-            await writeFile(file, image.bytes, { flag: 'wx', signal });
-            return {
-              file,
-              content: {
-                type: 'file' as const,
-                uri: `data:${image.format.mime};base64,${image.bytes.toString('base64')}`,
-                mime: image.format.mime,
-                name: file,
-              },
-            };
-          }),
-        );
-        const files = saved.map((image) => image.file);
-        const revised = [...items].reverse().find((item) => item.revised_prompt)?.revised_prompt;
-        const totalBytes = images.reduce((total, image) => total + image.bytes.length, 0);
-        const durationMs = Date.now() - startedAt;
-        stats.generated++;
-        stats.generatedMs += durationMs;
-        stats.images += images.length;
-        stats.totalBytes += totalBytes;
-        for (const image of images) bumpCount(stats.formats, image.format.ext);
-        stats.lastFiles = files.map((file) => path.basename(file));
-        stats.lastGeneratedAt = new Date().toISOString();
-
-        log({
-          event: 'generated',
-          deployment: config.deployment,
-          endpoint: request.url.origin,
-          apiVersion: request.url.searchParams.get('api-version') ?? undefined,
-          size: input.size ?? DEFAULT_SIZE,
-          quality: input.quality,
-          background: input.background,
-          outputFormat: input.output_format,
-          n: images.length,
-          formats: images.map((image) => image.format.ext),
-          files: files.map((file) => path.basename(file)),
-          totalBytes,
-          durationMs,
-        });
-        return {
-          output: { files, ...(revised ? { revised_prompt: revised } : {}) },
-          content: [
-            {
-              type: 'text' as const,
-              text: `Generated ${files.length} image${files.length === 1 ? '' : 's'}:\n${files.join('\n')}${revised ? `\n\nRevised prompt: ${revised}` : ''}`,
-            },
-            ...saved.map((image) => image.content),
-          ],
-        };
-      } catch (error) {
-        const durationMs = Date.now() - startedAt;
-        const fields = failureFields(error, toolCtx.signal);
-        stats.failed++;
-        bumpCount(stats.failureReasons, typeof fields.reason === 'string' ? fields.reason : 'unexpected');
-        if (typeof fields.azureStatus === 'number') {
-          bumpCount(
-            stats.azureErrors,
-            typeof fields.azureCode === 'string'
-              ? `${fields.azureStatus} ${fields.azureCode}`
-              : `${fields.azureStatus}`,
-          );
-        }
-        log({
-          event: 'failed',
-          deployment,
-          ...fields,
-          durationMs,
-        });
-        throw error;
-      }
-    },
+            headers: { 'Content-Type': 'application/json' },
+            logFields: { background: input.background, outputFormat: input.output_format },
+          };
+        },
+      }),
   };
-  return { tool, formatStats: () => formatImageStats(stats, resolvedConfig) };
+
+  const editTool = {
+    name: 'azure_imageedit',
+    description:
+      'Edit existing images with an Azure OpenAI GPT-image deployment (images/edits). Provide one to 16 local PNG/JPEG image paths plus a text instruction; an optional PNG mask limits edits to its transparent areas. Requires AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_IMAGE_DEPLOYMENT env vars, or equivalent plugin options. Supports image size, quality, batches of 1–10 edited images, and input-fidelity control.',
+    input: EditInput,
+    output: Output,
+    execute: async (input: typeof EditInput.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) =>
+      executeImageOperation({
+        kind: 'edit',
+        input,
+        toolCtx,
+        prepare: async (config, signal) => {
+          validateOutputOptions(input);
+          const { images, mask } = await readEditImages(directory, input, signal);
+          const request = editRequest(config, input, images, mask);
+          return {
+            url: request.url,
+            body: request.body,
+            headers: {},
+            logFields: {
+              inputImages: images.map((image) => image.filename),
+              inputFormats: images.map((image) => image.format.ext),
+              ...(mask ? { mask: mask.filename } : {}),
+              inputFidelity: input.input_fidelity,
+              background: input.background,
+              outputFormat: input.output_format,
+            },
+          };
+        },
+      }),
+  };
+
+  return { generateTool, editTool, formatStats: () => formatImageStats(stats, resolvedConfig) };
 }
 
 function isDisabled(options: unknown): boolean {
@@ -285,7 +397,8 @@ function failureFields(error: unknown, signal: AbortSignal): Record<string, unkn
   if (/^(Missing|Invalid) Azure/u.test(message) || message === 'Azure endpoint must use HTTP or HTTPS') {
     return { reason: 'configuration' };
   }
-  if (/^(Transparent backgrounds|output_compression)/u.test(message)) return { reason: 'invalid-input' };
+  if (/^(Invalid image input|Transparent backgrounds|output_compression)/u.test(message))
+    return { reason: 'invalid-input' };
   return { reason: 'unexpected' };
 }
 
@@ -293,6 +406,8 @@ function failureFields(error: unknown, signal: AbortSignal): Record<string, unkn
 // they never hold prompts, keys, image bytes, or Azure error text.
 interface ImageStats {
   calls: number;
+  generateCalls: number;
+  editCalls: number;
   generated: number;
   failed: number;
   generatedMs: number;
@@ -308,6 +423,8 @@ interface ImageStats {
 function createStats(): ImageStats {
   return {
     calls: 0,
+    generateCalls: 0,
+    editCalls: 0,
     generated: 0,
     failed: 0,
     generatedMs: 0,
@@ -338,7 +455,7 @@ function formatImageStats(stats: ImageStats, config: ReturnType<typeof requireCo
   return [
     '**azure-image stats** (since last plugin reload)',
     `deployment: ${config.deployment} · endpoint: ${parseEndpoint(config.endpoint).origin}`,
-    `calls: ${stats.calls} — generated ${stats.generated} (avg ${avgGenerated}ms) · failed ${stats.failed}`,
+    `calls: ${stats.calls} (generate ${stats.generateCalls}, edit ${stats.editCalls}) — generated ${stats.generated} (avg ${avgGenerated}ms) · failed ${stats.failed}`,
     `images: ${stats.images} · ${stats.totalBytes} bytes · formats: ${formatCounts(stats.formats)}`,
     `failures by reason: ${formatCounts(stats.failureReasons)}`,
     `azure errors: ${formatCounts(stats.azureErrors)}`,
@@ -383,19 +500,31 @@ function parseEndpoint(endpoint: string): URL {
   return url;
 }
 
-function generationRequest(config: ReturnType<typeof requireConfig>, input: typeof Input.Type) {
-  if (input.background === 'transparent' && input.output_format === 'jpeg')
-    throw new Error('Transparent backgrounds require output_format: "png"');
-  if (input.output_compression !== undefined && input.output_format !== 'jpeg')
-    throw new Error('output_compression requires output_format: "jpeg"');
-
+function imageRequestUrl(config: ReturnType<typeof requireConfig>, operation: 'generations' | 'edits') {
   const url = parseEndpoint(config.endpoint);
   const base = url.pathname.replace(/\/+$/u, '');
   const v1 = base.endsWith('/openai/v1');
   url.pathname = v1
-    ? `${base}/images/generations`
-    : `${base}/openai/deployments/${encodeURIComponent(config.deployment)}/images/generations`;
+    ? `${base}/images/${operation}`
+    : `${base}/openai/deployments/${encodeURIComponent(config.deployment)}/images/${operation}`;
   url.searchParams.set('api-version', config.apiVersion ?? (v1 ? V1_API_VERSION : DEPLOYMENT_API_VERSION));
+  return { url, v1 };
+}
+
+function validateOutputOptions(input: {
+  background?: string;
+  output_format?: string;
+  output_compression?: number;
+}): void {
+  if (input.background === 'transparent' && input.output_format === 'jpeg')
+    throw new Error('Transparent backgrounds require output_format: "png"');
+  if (input.output_compression !== undefined && input.output_format !== 'jpeg')
+    throw new Error('output_compression requires output_format: "jpeg"');
+}
+
+function generationRequest(config: ReturnType<typeof requireConfig>, input: typeof Input.Type) {
+  validateOutputOptions(input);
+  const { url, v1 } = imageRequestUrl(config, 'generations');
 
   return {
     url,
@@ -410,6 +539,86 @@ function generationRequest(config: ReturnType<typeof requireConfig>, input: type
       output_compression: input.output_compression,
     },
   };
+}
+
+const MAX_EDIT_IMAGE_BYTES = 50 * 1024 * 1024;
+const MAX_MASK_BYTES = 4 * 1024 * 1024;
+
+interface EditImageFile {
+  bytes: Buffer;
+  format: ReturnType<typeof imageFormat>;
+  filename: string;
+}
+
+function editRequest(
+  config: ReturnType<typeof requireConfig>,
+  input: typeof EditInput.Type,
+  images: EditImageFile[],
+  mask: EditImageFile | undefined,
+) {
+  const { url, v1 } = imageRequestUrl(config, 'edits');
+  const body = new FormData();
+  if (v1) body.append('model', config.deployment);
+  // Azure's documented form uses repeated image[] parts for one or more inputs.
+  for (const image of images) {
+    body.append('image[]', new Blob([new Uint8Array(image.bytes)], { type: image.format.mime }), image.filename);
+  }
+  if (mask) body.append('mask', new Blob([new Uint8Array(mask.bytes)], { type: mask.format.mime }), mask.filename);
+  body.append('prompt', input.prompt);
+  body.append('n', String(input.n ?? 1));
+  body.append('size', input.size ?? DEFAULT_SIZE);
+  if (input.quality !== undefined) body.append('quality', input.quality);
+  if (input.input_fidelity !== undefined) body.append('input_fidelity', input.input_fidelity);
+  if (input.background !== undefined) body.append('background', input.background);
+  if (input.output_format !== undefined) body.append('output_format', input.output_format);
+  if (input.output_compression !== undefined) body.append('output_compression', String(input.output_compression));
+  return { url, body };
+}
+
+async function readEditImages(
+  directory: string,
+  input: typeof EditInput.Type,
+  signal: AbortSignal,
+): Promise<{ images: EditImageFile[]; mask: EditImageFile | undefined }> {
+  const images: EditImageFile[] = [];
+  for (const [index, imagePath] of input.images.entries()) {
+    images.push(await readEditImageFile(directory, imagePath, `images[${index}]`, MAX_EDIT_IMAGE_BYTES, signal));
+  }
+  const mask = input.mask ? await readEditImageFile(directory, input.mask, 'mask', MAX_MASK_BYTES, signal) : undefined;
+  if (mask && mask.format.ext !== 'png') {
+    throw new Error(`Invalid image input: mask must be a PNG image (got ${mask.format.ext})`);
+  }
+  return { images, mask };
+}
+
+async function readEditImageFile(
+  directory: string,
+  filePath: string,
+  label: string,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<EditImageFile> {
+  const resolved = path.resolve(directory, filePath);
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(resolved, { signal });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new Error(`Invalid image input: could not read ${label} (${path.basename(resolved)})`);
+  }
+  let format: ReturnType<typeof imageFormat>;
+  try {
+    format = imageFormat(bytes);
+  } catch {
+    throw new Error(`Invalid image input: ${label} is not a supported PNG or JPEG image`);
+  }
+  if (format.ext === 'webp') {
+    throw new Error(`Invalid image input: ${label} is not a supported PNG or JPEG image`);
+  }
+  if (bytes.length > maxBytes) {
+    throw new Error(`Invalid image input: ${label} exceeds the ${maxBytes}-byte size limit`);
+  }
+  return { bytes, format, filename: path.basename(resolved) };
 }
 
 async function readResponse(response: Response) {

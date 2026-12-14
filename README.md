@@ -10,7 +10,7 @@ the repository root is not a plugin.
 | Plugin                                        | Purpose                                                                  | External requirements                                                          |
 | --------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
 | [secret-guardrail](packages/secret-guardrail) | Redact detected secrets from submitted prompts and outgoing chat context | User-installed [Gitleaks CLI](https://github.com/gitleaks/gitleaks#installing) |
-| [azure-image](packages/azure-image)           | Generate and save images with Azure OpenAI GPT-image deployments         | Azure OpenAI GPT-image deployment (endpoint, API key, deployment name)         |
+| [azure-image](packages/azure-image)           | Generate/edit and save images with Azure OpenAI GPT-image deployments    | Azure OpenAI GPT-image deployment (endpoint, API key, deployment name)         |
 
 ## Install a plugin directly from GitHub
 
