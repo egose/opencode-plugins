@@ -78,19 +78,50 @@ full commit SHA: branches and tags are re-checked for updates (and
 Plugin `options` take precedence over environment variables. Held values never
 leave the OpenCode server process; the model only sees the tool definition.
 
-| Option       | Environment fallback                                           | Description                                                                                                                                                                                                                                                                                                                     |
-| ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- |
-| `enabled`    | — (default `true`)                                             | `false` loads the plugin as a no-op: `azure_imagegen`, `azure_imageedit`, and the `/azure-image-stats` command are not registered and no other option or credential validation runs, so the package entry (with or without complete configuration) can stay in place while turned off. Flip back to `true` and reload to enable |
-| `endpoint`   | `AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_BASE_URL`          | Resource root (`https://<resource>.openai.azure.com`) or a v1 base URL (`.../openai/v1/`)                                                                                                                                                                                                                                       |
-| `apiKey`     | `AZURE_OPENAI_API_KEY`, then `AZURE_IMAGE_API_KEY`             | Azure OpenAI API key for the resource                                                                                                                                                                                                                                                                                           |
-| `deployment` | `AZURE_IMAGE_DEPLOYMENT`, then `AZURE_OPENAI_IMAGE_DEPLOYMENT` | GPT-image deployment name                                                                                                                                                                                                                                                                                                       |
-| `apiVersion` | `AZURE_OPENAI_IMAGE_API_VERSION`                               | Defaults to `2025-04-01-preview` for deployment-scoped endpoints, `preview` for v1 endpoints                                                                                                                                                                                                                                    |
-| `timeoutMs`  | — (default `300000`)                                           | Shared budget for generation, download, and saving; session cancellation still applies                                                                                                                                                                                                                                          |
-| `logPath`    | — (default `~/.config/opencode/azure-image.jsonl`)             | Metadata-only JSONL log (see Logging below); an absolute path overrides it, `false` disables logging                                                                                                                                                                                                                            |     |
+| Option            | Environment fallback                                           | Description                                                                                                                                                                                                                                                                                                                     |
+| ----------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- |
+| `enabled`         | — (default `true`)                                             | `false` loads the plugin as a no-op: `azure_imagegen`, `azure_imageedit`, and the `/azure-image-stats` command are not registered and no other option or credential validation runs, so the package entry (with or without complete configuration) can stay in place while turned off. Flip back to `true` and reload to enable |
+| `endpoint`        | `AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_BASE_URL`          | Resource root (`https://<resource>.openai.azure.com`) or a v1 base URL (`.../openai/v1/`)                                                                                                                                                                                                                                       |
+| `apiKey`          | `AZURE_OPENAI_API_KEY`, then `AZURE_IMAGE_API_KEY`             | Azure OpenAI API key for the resource                                                                                                                                                                                                                                                                                           |
+| `deployment`      | `AZURE_IMAGE_DEPLOYMENT`, then `AZURE_OPENAI_IMAGE_DEPLOYMENT` | GPT-image deployment name                                                                                                                                                                                                                                                                                                       |
+| `apiVersion`      | `AZURE_OPENAI_IMAGE_API_VERSION`                               | Defaults to `2025-04-01-preview` for deployment-scoped endpoints, `preview` for v1 endpoints                                                                                                                                                                                                                                    |
+| `timeoutMs`       | — (default `300000`)                                           | Shared budget for generation, download, and saving; session cancellation still applies                                                                                                                                                                                                                                          |
+| `azure_imagegen`  | —                                                              | Per-tool overrides for `azure_imagegen` (see [Per-tool options](#per-tool-options)); omitted fields fall back to the top-level options, then environment variables                                                                                                                                                              |
+| `azure_imageedit` | —                                                              | Per-tool overrides for `azure_imageedit` (see [Per-tool options](#per-tool-options)); omitted fields fall back to the top-level options, then environment variables                                                                                                                                                             |
+| `logPath`         | — (default `~/.config/opencode/azure-image.jsonl`)             | Metadata-only JSONL log (see Logging below); an absolute path overrides it, `false` disables logging                                                                                                                                                                                                                            |     |
 
 Use an `https://` endpoint for any remote resource: the plugin also accepts
 `http://` (for local proxies and test servers), but a remote plaintext endpoint
 would expose the API key in transit.
+
+### Per-tool options
+
+The `azure_imagegen` and `azure_imageedit` options objects override the
+top-level options **field by field** for that tool only, so the two tools can
+use different resources or deployments. Any of `endpoint`, `apiKey`,
+`deployment`, `apiVersion`, and `timeoutMs` may be set per tool; omitted
+fields fall back to the top-level option of the same name, then to the
+environment variables above. `enabled` and `logPath` remain global.
+
+```jsonc
+{
+  "options": {
+    "endpoint": "https://<shared-resource>.openai.azure.com",
+    "apiKey": "{env:AZURE_OPENAI_API_KEY}",
+    "deployment": "<fallback-deployment>",
+    "azure_imagegen": { "deployment": "<generation-deployment>" },
+    "azure_imageedit": {
+      "endpoint": "https://<edit-resource>.openai.azure.com",
+      "deployment": "<edit-deployment>",
+      "timeoutMs": 600000,
+    },
+  },
+}
+```
+
+Both tools' resolved configurations are validated when the plugin loads; if
+either is incomplete or invalid, neither tool nor the `/azure-image-stats`
+command is registered.
 
 ## Tools
 
@@ -158,7 +189,8 @@ interrupt generation. The OpenCode session transcript still records the tool
 call itself, as with any tool.
 
 `/azure-image-stats` summarizes the current plugin instance since it last
-loaded — generate/edit calls, generated/failed counts with average generation
+loaded — the resolved generate/edit deployments and endpoint origins,
+generate/edit calls, generated/failed counts with average generation
 time, images, bytes, formats, failure reasons and Azure statuses/codes, and
 the last generated file basenames. These counters are kept in memory (like
 secret-guardrail's `/secrets-stats`), not read from the JSONL log, so they
@@ -167,8 +199,9 @@ reset on plugin reload.
 ## Limitations
 
 - Unless `enabled: false`, configuration is validated when the plugin loads: if the endpoint, API key,
-  or deployment cannot be resolved from options and the server process
-  environment, or the endpoint is not a valid HTTP(S) URL, plugin load fails
+  or deployment cannot be resolved for either tool from its per-tool options,
+  the top-level options, or the server process environment, or a resolved
+  endpoint is not a valid HTTP(S) URL, plugin load fails
   and neither tool nor the `/azure-image-stats` command is registered. Fix the configuration and reload
   (config-file options reload automatically) or restart the server (for
   environment variables). The per-call check remains as a safety net.

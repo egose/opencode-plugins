@@ -328,6 +328,41 @@ test('environment variables supply configuration and plugin options override the
   ]);
 });
 
+test('per-tool azure_imagegen/azure_imageedit options override top-level options with fallback', async (t) => {
+  const seen: string[] = [];
+  const handler: Handler = async (request) => {
+    const url = new URL(request.url);
+    seen.push(`${url.pathname}?api-version=${url.searchParams.get('api-version')} ${request.headers.get('api-key')}`);
+    if (url.pathname.endsWith('/images/edits')) await new Promise((resolve) => setTimeout(resolve, 100));
+    return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+  };
+  const genFixture = await fixture(t, handler);
+  const editFixture = await fixture(t, handler);
+  process.env.AZURE_OPENAI_ENDPOINT = editFixture.baseUrl;
+  process.env.AZURE_OPENAI_API_KEY = 'env-key';
+  process.env.AZURE_IMAGE_DEPLOYMENT = 'env deployment';
+  process.env.AZURE_OPENAI_IMAGE_API_VERSION = 'env-version';
+  const options = {
+    endpoint: genFixture.baseUrl,
+    apiKey: 'top-key',
+    deployment: 'top deployment',
+    apiVersion: 'top-version',
+    azure_imagegen: { apiKey: 'gen-key', deployment: 'gen deployment', apiVersion: 'gen-version' },
+    azure_imageedit: { endpoint: editFixture.baseUrl, deployment: 'edit deployment', timeoutMs: 20 },
+  };
+  await runTool(createTool(options, genFixture.directory)!, { prompt: 'per-tool generation' });
+  await writeFile(join(editFixture.directory, 'input.png'), png);
+  // The edit override's 20ms timeout interrupts the handler's 100ms delay,
+  // while its apiKey/apiVersion fall back to the top-level options.
+  await assert.rejects(
+    runEditTool(createEditTool(options, editFixture.directory)!, { prompt: 'per-tool edit', images: ['input.png'] }),
+  );
+  assert.deepEqual(seen, [
+    '/openai/deployments/gen%20deployment/images/generations?api-version=gen-version gen-key',
+    '/openai/deployments/edit%20deployment/images/edits?api-version=top-version top-key',
+  ]);
+});
+
 test('missing or invalid configuration fails at creation time, before registration or HTTP', async (t) => {
   let requests = 0;
   const f = await fixture(t, () => {
@@ -342,6 +377,32 @@ test('missing or invalid configuration fails at creation time, before registrati
   assert.throws(
     () => createTool({ endpoint: 'ftp://example.invalid', apiKey: 'test-key', deployment: 'test' }, f.directory),
     /must use HTTP or HTTPS/,
+  );
+  // A complete generation override does not rescue an unresolved edit config:
+  // both tools are validated before either is registered.
+  assert.throws(
+    () => createTool({ azure_imagegen: { endpoint: f.baseUrl, apiKey: 'test-key', deployment: 'gen' } }, f.directory),
+    /Missing Azure endpoint/,
+  );
+  assert.throws(
+    () =>
+      createEditTool(
+        { endpoint: f.baseUrl, apiKey: 'test-key', deployment: 'top', azure_imageedit: { endpoint: 'not a url' } },
+        f.directory,
+      ),
+    /Invalid Azure endpoint/,
+  );
+  assert.throws(() =>
+    createTool(
+      { endpoint: f.baseUrl, apiKey: 'test-key', deployment: 'top', azure_imagegen: { timeoutMs: -1 } },
+      f.directory,
+    ),
+  );
+  assert.throws(() =>
+    createTool(
+      { endpoint: f.baseUrl, apiKey: 'test-key', deployment: 'top', azure_imageedit: { deployment: ' ' } },
+      f.directory,
+    ),
   );
   const tools: Tool[] = [];
   const commands: CommandDefinition[] = [];
@@ -380,6 +441,10 @@ test('enabled: false loads as a no-op without configuration validation or regist
   assert.equal(createEditTool({ enabled: false }, f.directory), undefined);
   assert.equal(createTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
   assert.equal(createEditTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
+  assert.equal(
+    createTool({ enabled: false, azure_imagegen: { endpoint: 123 }, azure_imageedit: { timeoutMs: -1 } }, f.directory),
+    undefined,
+  );
   assert.throws(() => createTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
   assert.throws(() => createEditTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
 
@@ -501,7 +566,14 @@ test('setup registers azure-image-stats reporting in-memory counters without sen
   const commands: CommandDefinition[] = [];
   const synthetic: Array<{ sessionID: string; text: string }> = [];
   const context = {
-    options: { endpoint: f.baseUrl, apiKey: 'stats-key', deployment: 'stats deployment', logPath: false },
+    options: {
+      endpoint: f.baseUrl,
+      apiKey: 'stats-key',
+      deployment: 'stats deployment',
+      azure_imagegen: { deployment: 'stats gen deployment' },
+      azure_imageedit: { deployment: 'stats edit deployment' },
+      logPath: false,
+    },
     location: { directory: f.directory },
     tool: {
       async transform(callback: (editor: { add(tool: Tool): void }) => void) {
@@ -537,7 +609,8 @@ test('setup registers azure-image-stats reporting in-memory counters without sen
   assert.equal(synthetic.length, 1);
   assert.equal(synthetic[0].sessionID, 'test-session');
   assert.match(synthetic[0].text, /\*\*azure-image stats\*\* \(since last plugin reload\)/u);
-  assert.match(synthetic[0].text, /deployment: stats deployment/u);
+  assert.match(synthetic[0].text, /generate: stats gen deployment · endpoint: http:\/\/127\.0\.0\.1:\d+/u);
+  assert.match(synthetic[0].text, /edit: stats edit deployment · endpoint: http:\/\/127\.0\.0\.1:\d+/u);
   assert.match(synthetic[0].text, /calls: 0 \(generate 0, edit 0\) — generated 0 \(avg 0ms\) · failed 0/u);
   assert.match(synthetic[0].text, /failures by reason: none/u);
   assert.match(synthetic[0].text, /last generated: none/u);

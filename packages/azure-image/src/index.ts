@@ -15,6 +15,14 @@ const DEPLOYMENT_API_VERSION = '2025-04-01-preview';
 const V1_API_VERSION = 'preview';
 const MAX_ERROR_DETAIL_LENGTH = 500;
 
+const ToolOptions = Schema.Struct({
+  endpoint: Schema.optional(NonBlankString),
+  apiKey: Schema.optional(NonBlankString),
+  deployment: Schema.optional(NonBlankString),
+  apiVersion: Schema.optional(NonBlankString),
+  timeoutMs: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_147_483_647 }))),
+});
+
 const Options = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   endpoint: Schema.optional(NonBlankString),
@@ -22,6 +30,8 @@ const Options = Schema.Struct({
   deployment: Schema.optional(NonBlankString),
   apiVersion: Schema.optional(NonBlankString),
   timeoutMs: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_147_483_647 }))),
+  azure_imagegen: Schema.optional(ToolOptions),
+  azure_imageedit: Schema.optional(ToolOptions),
   logPath: Schema.optional(Schema.Union([NonBlankString, Schema.Literal(false)])),
 });
 
@@ -167,8 +177,12 @@ function createToolsWithStats(options: unknown, directory: string) {
   // option or credential validation runs, so its config can stay in place.
   if (isDisabled(options)) return undefined;
   const configured = Schema.decodeUnknownSync(Options)(options ?? {});
-  // Fail plugin load before registration when Azure configuration is unresolved or invalid.
-  const resolvedConfig = requireConfig(configured);
+  const generateOptions = resolveToolOptions(configured, 'generate');
+  const editOptions = resolveToolOptions(configured, 'edit');
+  // Fail plugin load before registration when either tool's resolved Azure
+  // configuration is unresolved or invalid.
+  const generateConfig = requireConfig(generateOptions);
+  const editConfig = requireConfig(editOptions);
   const log = createMetadataLogger(configured.logPath ?? defaultLogPath());
   const stats = createStats();
 
@@ -191,7 +205,7 @@ function createToolsWithStats(options: unknown, directory: string) {
     let deployment: string | undefined;
     let prepared: PreparedImageRequest | undefined;
     try {
-      const config = requireConfig(configured);
+      const config = requireConfig(kind === 'generate' ? generateOptions : editOptions);
       deployment = config.deployment;
       const signal = AbortSignal.any([toolCtx.signal, AbortSignal.timeout(config.timeoutMs)]);
       signal.throwIfAborted();
@@ -349,7 +363,11 @@ function createToolsWithStats(options: unknown, directory: string) {
       }),
   };
 
-  return { generateTool, editTool, formatStats: () => formatImageStats(stats, resolvedConfig) };
+  return {
+    generateTool,
+    editTool,
+    formatStats: () => formatImageStats(stats, { generate: generateConfig, edit: editConfig }),
+  };
 }
 
 function isDisabled(options: unknown): boolean {
@@ -450,17 +468,35 @@ function formatCounts(counts: Map<string, number>): string {
   );
 }
 
-function formatImageStats(stats: ImageStats, config: ReturnType<typeof requireConfig>): string {
+function formatImageStats(
+  stats: ImageStats,
+  configs: { generate: ReturnType<typeof requireConfig>; edit: ReturnType<typeof requireConfig> },
+): string {
   const avgGenerated = stats.generated > 0 ? Math.round(stats.generatedMs / stats.generated) : 0;
   return [
     '**azure-image stats** (since last plugin reload)',
-    `deployment: ${config.deployment} · endpoint: ${parseEndpoint(config.endpoint).origin}`,
+    `generate: ${configs.generate.deployment} · endpoint: ${parseEndpoint(configs.generate.endpoint).origin}`,
+    `edit: ${configs.edit.deployment} · endpoint: ${parseEndpoint(configs.edit.endpoint).origin}`,
     `calls: ${stats.calls} (generate ${stats.generateCalls}, edit ${stats.editCalls}) — generated ${stats.generated} (avg ${avgGenerated}ms) · failed ${stats.failed}`,
     `images: ${stats.images} · ${stats.totalBytes} bytes · formats: ${formatCounts(stats.formats)}`,
     `failures by reason: ${formatCounts(stats.failureReasons)}`,
     `azure errors: ${formatCounts(stats.azureErrors)}`,
     `last generated: ${stats.lastGeneratedAt ? `${stats.lastGeneratedAt} · ${stats.lastFiles.join(', ')}` : 'none'}`,
   ].join('\n');
+}
+
+// Per-tool options override the top-level options field by field; anything
+// omitted falls back to the top level here and then to environment variables
+// inside requireConfig.
+function resolveToolOptions(configured: typeof Options.Type, kind: 'generate' | 'edit') {
+  const overrides = kind === 'generate' ? configured.azure_imagegen : configured.azure_imageedit;
+  return {
+    endpoint: overrides?.endpoint ?? configured.endpoint,
+    apiKey: overrides?.apiKey ?? configured.apiKey,
+    deployment: overrides?.deployment ?? configured.deployment,
+    apiVersion: overrides?.apiVersion ?? configured.apiVersion,
+    timeoutMs: overrides?.timeoutMs ?? configured.timeoutMs,
+  };
 }
 
 function requireConfig(options: typeof Options.Type) {
