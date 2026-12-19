@@ -1,11 +1,48 @@
 # opencode-plugins
 
-A collection of independent [OpenCode V2 plugins](https://opencode.ai/docs/build/plugins).
-Each plugin lives in its own npm workspace under `packages/`, with its own
-entrypoint, dependencies, documentation, and tests. Load only the plugins you want;
-the repository root is not a plugin.
+Independent [OpenCode V2 plugins](https://opencode.ai/docs/build/plugins) and
+[agent skills](https://opencode.ai/docs/skills). Choose individual plugins from
+`packages/` or load the Markdown skills from `skills/`. The skills work without
+installing a plugin or JavaScript dependencies.
+
+## Skills
+
+| Skill                                                  | Example prompt                                                                                                         |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| [task-as-you-go](skills/task-as-you-go/SKILL.md)       | `@task-as-you-go Save these review findings as a prioritized plan in docs/tasks/ with acceptance criteria and checks.` |
+| [task-file-cleanup](skills/task-file-cleanup/SKILL.md) | `@task-file-cleanup Review docs/tasks/ for stale or duplicate tasks. Report proposed changes only.`                    |
+
+The [catalog](skills/index.json) provides both skills together. Cleanup uses
+the status and dependency rules in `task-as-you-go`. The task template and
+delegation guide are available when a plan needs them.
+
+### Load the catalog
+
+Once the catalog reaches `main`, add this URL to the `skills` array in your
+project or global `opencode.json(c)`, keeping any existing entries:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "skills": ["https://raw.githubusercontent.com/egose/opencode-plugins/main/skills/"],
+}
+```
+
+OpenCode appends `index.json` to the directory URL and downloads the listed
+files. To pin a revision, replace `main` with a full commit SHA. A release tag
+such as `v0.1.0` also works once that tag contains the catalog.
+
+For local development, replace the URL with the absolute path to the clone's
+`skills/` directory, for example `/path/to/opencode-plugins/skills`. Use one
+source for these IDs so you can edit the repository files directly. Mention
+`@task-as-you-go` or `@task-file-cleanup` in a prompt to load a skill.
+
+Copyable example: [`examples/opencode.skills.jsonc`](examples/opencode.skills.jsonc).
 
 ## Plugins
+
+Each plugin lives in its own npm workspace under `packages/`, with its own
+entrypoint, dependencies, documentation, and tests.
 
 | Plugin                                        | Purpose                                                                       | External requirements                                                          |
 | --------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
@@ -96,6 +133,12 @@ This repository does not modify your OpenCode configuration automatically.
 
 AI contributors should follow [`AGENTS.md`](AGENTS.md).
 
+To check the skill catalog with Node.js 22 or newer, run `npm run check:skills`.
+It checks the published files, skill names and descriptions, and local links
+including heading references. When changing a skill or a supporting file,
+bump that skill's `version` in `skills/index.json` so OpenCode refreshes its
+cache. Catalog versions are independent of the repository's release tags.
+
 Use Node.js 22 or newer and npm with workspace support:
 
 ```sh
@@ -134,3 +177,7 @@ suite. It **is** required to use `secret-guardrail` in OpenCode.
 OpenCode loads TypeScript entrypoints directly, so these server-only packages do
 not need a build step. Keep plugins independently installable; do not add an
 aggregate entrypoint that enables every plugin.
+
+## License
+
+[Apache-2.0](LICENSE) · Junmin Ahn
