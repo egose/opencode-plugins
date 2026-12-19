@@ -7,10 +7,10 @@ the repository root is not a plugin.
 
 ## Plugins
 
-| Plugin                                        | Purpose                                                                  | External requirements                                                          |
-| --------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| [secret-guardrail](packages/secret-guardrail) | Redact detected secrets from submitted prompts and outgoing chat context | User-installed [Gitleaks CLI](https://github.com/gitleaks/gitleaks#installing) |
-| [azure-image](packages/azure-image)           | Generate/edit and save images with Azure OpenAI GPT-image deployments    | Azure OpenAI GPT-image deployment (endpoint, API key, deployment name)         |
+| Plugin                                        | Purpose                                                                       | External requirements                                                          |
+| --------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| [secret-guardrail](packages/secret-guardrail) | Redact detected secrets from submitted prompts and outgoing chat context      | User-installed [Gitleaks CLI](https://github.com/gitleaks/gitleaks#installing) |
+| [azure-image](packages/azure-image)           | Generate, edit, and save images with Azure-hosted OpenAI, MAI, or FLUX models | Azure image deployment (endpoint, API key, deployment name)                    |
 
 ## Install a plugin directly from GitHub
 
@@ -47,7 +47,7 @@ and `opencode plugin update` re-resolves the revision to its current commit.
 Use a full commit SHA instead when the installed revision should stay frozen.
 
 **Each plugin's external prerequisites must still be satisfied in the OpenCode
-server process** — Gitleaks for `secret-guardrail`, an Azure GPT-image
+server process** — Gitleaks for `secret-guardrail`, a supported Azure image
 deployment for `azure-image`. See each plugin's README for executable
 resolution, options, and limitations.
 

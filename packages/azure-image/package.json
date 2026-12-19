@@ -1,7 +1,7 @@
 {
   "name": "opencode-azure-image",
   "version": "0.1.0",
-  "description": "Generate images with Azure OpenAI GPT-image deployments from OpenCode V2",
+  "description": "Generate and edit images with Azure-hosted OpenAI, MAI, and FLUX deployments from OpenCode V2",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

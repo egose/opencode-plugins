@@ -14,22 +14,30 @@ const DEFAULT_SIZE = '1024x1024';
 const DEPLOYMENT_API_VERSION = '2025-04-01-preview';
 const V1_API_VERSION = 'preview';
 const MAX_ERROR_DETAIL_LENGTH = 500;
+const MAI_API_PATH = '/mai/v1';
+const BFL_API_PATH = '/providers/blackforestlabs/v1';
+const MAI_EDIT_IMAGE_LIMIT = 5;
 
-const ToolOptions = Schema.Struct({
+const BFL_MODELS = [
+  { id: 'FLUX.2-flex', path: 'flux-2-flex', editImageLimit: 10 },
+  { id: 'FLUX.2-pro', path: 'flux-2-pro', editImageLimit: 8 },
+  { id: 'FLUX.1-Kontext-pro', path: 'flux-kontext-pro', editImageLimit: 1 },
+  { id: 'FLUX-1.1-pro', path: 'flux-pro-1.1', editImageLimit: 0 },
+] as const;
+
+const toolOptionFields = {
+  apiFamily: Schema.optional(Schema.Literals(['openai', 'mai', 'bfl'])),
   endpoint: Schema.optional(NonBlankString),
   apiKey: Schema.optional(NonBlankString),
   deployment: Schema.optional(NonBlankString),
   apiVersion: Schema.optional(NonBlankString),
   timeoutMs: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_147_483_647 }))),
-});
+};
+const ToolOptions = Schema.Struct(toolOptionFields);
 
 const Options = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
-  endpoint: Schema.optional(NonBlankString),
-  apiKey: Schema.optional(NonBlankString),
-  deployment: Schema.optional(NonBlankString),
-  apiVersion: Schema.optional(NonBlankString),
-  timeoutMs: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_147_483_647 }))),
+  ...toolOptionFields,
   azure_imagegen: Schema.optional(ToolOptions),
   azure_imageedit: Schema.optional(ToolOptions),
   logPath: Schema.optional(Schema.Union([NonBlankString, Schema.Literal(false)])),
@@ -37,25 +45,26 @@ const Options = Schema.Struct({
 
 const SizeOption = Schema.optional(Schema.String.check(Schema.isPattern(/^(?:auto|[1-9]\d*x[1-9]\d*)$/u))).annotate({
   description:
-    'Image size, e.g. "1024x1024", "1536x1024", "1024x1536", or "auto". Supported dimensions depend on the deployment. Defaults to "1024x1024".',
+    'Image size, e.g. "1024x1024", "1536x1024", or "auto". OpenAI defaults to "1024x1024"; MAI and BFL use the deployment default when omitted. Omit for MAI edits. Native FLUX.1 Kontext uses the requested aspect ratio.',
 });
 const CountOption = Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))).annotate({
-  description: 'Number of images to generate, from 1 to 10. Defaults to 1.',
+  description: 'Number of output images. Defaults to 1. GPT-image deployments support up to 10; MAI and BFL support 1.',
 });
 const QualityOption = Schema.optional(Schema.Literals(['auto', 'low', 'medium', 'high', 'xhigh', 'max'])).annotate({
   description:
-    'GPT-image quality. Most deployments support "low", "medium", and "high"; other values depend on the model. Omit to use the Azure default.',
+    'GPT-image quality. Supported values depend on the model. Omit for MAI, BFL, and other non-GPT-image deployments.',
 });
 const BackgroundOption = Schema.optional(Schema.Literals(['auto', 'transparent'])).annotate({
-  description: 'Image background. Transparent backgrounds require PNG output and a supporting deployment.',
+  description:
+    'Transparent background for compatible GPT-image deployments and MAI-Image-2.7 generation; requires PNG output.',
 });
 const OutputFormatOption = Schema.optional(Schema.Literals(['png', 'jpeg'])).annotate({
-  description: 'Output image format for GPT-image deployments: "png" or "jpeg". Azure defaults to PNG.',
+  description: 'Output image format for GPT-image and BFL deployments: "png" or "jpeg". MAI always returns PNG.',
 });
 const OutputCompressionOption = Schema.optional(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
 ).annotate({
-  description: 'Compression setting from 0 to 100. Requires output_format: "jpeg".',
+  description: 'GPT-image compression setting from 0 to 100. Requires output_format: "jpeg".',
 });
 const OutputDirOption = Schema.optional(NonBlankString).annotate({
   description:
@@ -86,18 +95,18 @@ const EditInput = Schema.Struct({
   }),
   images: Schema.Array(NonBlankString).check(Schema.isMinLength(1), Schema.isMaxLength(16)).annotate({
     description:
-      'Local PNG or JPEG image paths to edit (1 to 16 images, each under 50 MB): absolute paths, or paths relative to the current session location.',
+      'Local PNG/JPEG paths, absolute or relative to the session location. Up to 16 for GPT-image, 5 for MAI, and deployment-specific limits for BFL.',
   }),
   mask: Schema.optional(NonBlankString).annotate({
     description:
-      'Optional local PNG mask path (under 4 MB, same dimensions as the first input image). Fully transparent pixels indicate the areas to edit.',
+      'Optional PNG mask for compatible GPT-image deployments only (under 4 MB, same dimensions as the first input image). Transparent pixels indicate areas to edit.',
   }),
   size: SizeOption,
   n: CountOption,
   quality: QualityOption,
   input_fidelity: Schema.optional(Schema.Literals(['low', 'high'])).annotate({
     description:
-      'How strongly the model preserves the input images\' style and features (especially faces): "low" (Azure default) or "high". Not supported by every deployment.',
+      'How closely a compatible GPT-image model preserves input style and features: "low" or "high". Omit for MAI and BFL.',
   }),
   background: BackgroundOption,
   output_format: OutputFormatOption,
@@ -111,10 +120,12 @@ const Output = Schema.Struct({
   revised_prompt: Schema.optional(Schema.String),
 });
 
-interface PreparedImageRequest {
+interface ImageRequest {
   url: URL;
   body: string | FormData;
-  headers: Record<string, string>;
+}
+
+interface PreparedImageRequest extends ImageRequest {
   logFields: Record<string, unknown>;
 }
 
@@ -192,20 +203,18 @@ function createToolsWithStats(options: unknown, directory: string) {
     kind: 'generate' | 'edit';
     input: TInput;
     toolCtx: Pick<ToolContext, 'signal' | 'progress'>;
-    prepare: (
-      config: ReturnType<typeof requireConfig>,
-      signal: AbortSignal,
-    ) => PreparedImageRequest | Promise<PreparedImageRequest>;
+    prepare: (config: ImageConfig, signal: AbortSignal) => PreparedImageRequest | Promise<PreparedImageRequest>;
   }) {
     const { kind, input, toolCtx, prepare } = args;
     const startedAt = Date.now();
     stats.calls++;
     if (kind === 'generate') stats.generateCalls++;
     else stats.editCalls++;
+    const options = kind === 'generate' ? generateOptions : editOptions;
     let deployment: string | undefined;
     let prepared: PreparedImageRequest | undefined;
     try {
-      const config = requireConfig(kind === 'generate' ? generateOptions : editOptions);
+      const config = requireConfig(options);
       deployment = config.deployment;
       const signal = AbortSignal.any([toolCtx.signal, AbortSignal.timeout(config.timeoutMs)]);
       signal.throwIfAborted();
@@ -214,10 +223,14 @@ function createToolsWithStats(options: unknown, directory: string) {
         title: kind === 'edit' ? 'Editing images with Azure' : 'Generating images with Azure',
       });
 
+      const headers = new Headers();
+      if (config.apiFamily === 'bfl') headers.set('Authorization', `Bearer ${config.apiKey}`);
+      else headers.set('api-key', config.apiKey);
+      if (typeof prepared.body === 'string') headers.set('Content-Type', 'application/json');
       const items = await readResponse(
         await fetch(prepared.url, {
           method: 'POST',
-          headers: { 'api-key': config.apiKey, ...prepared.headers },
+          headers,
           body: prepared.body,
           signal,
         }),
@@ -264,10 +277,11 @@ function createToolsWithStats(options: unknown, directory: string) {
       log({
         event: 'generated',
         ...(kind === 'edit' ? { operation: 'edit' } : {}),
+        apiFamily: config.apiFamily,
         deployment: config.deployment,
         endpoint: prepared.url.origin,
         apiVersion: prepared.url.searchParams.get('api-version') ?? undefined,
-        size: input.size ?? DEFAULT_SIZE,
+        size: input.size ?? (config.apiFamily === 'openai' ? DEFAULT_SIZE : undefined),
         quality: input.quality,
         ...prepared.logFields,
         n: images.length,
@@ -300,6 +314,7 @@ function createToolsWithStats(options: unknown, directory: string) {
       log({
         event: 'failed',
         ...(kind === 'edit' ? { operation: 'edit', ...prepared?.logFields } : {}),
+        apiFamily: options.apiFamily,
         deployment,
         ...fields,
         durationMs,
@@ -310,8 +325,7 @@ function createToolsWithStats(options: unknown, directory: string) {
 
   const generateTool = {
     name: 'azure_imagegen',
-    description:
-      'Generate and save images with Azure OpenAI GPT-image deployments (images/generations). Requires AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_IMAGE_DEPLOYMENT env vars, or equivalent plugin options. Supports image size, quality, transparency, PNG/JPEG output, and batches of 1–10 images.',
+    description: `Generate and save images from a text prompt with the configured Azure image deployment (API family: ${generateConfig.apiFamily}).`,
     input: Input,
     output: Output,
     execute: async (input: typeof Input.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) =>
@@ -319,22 +333,16 @@ function createToolsWithStats(options: unknown, directory: string) {
         kind: 'generate',
         input,
         toolCtx,
-        prepare: (config) => {
-          const request = generationRequest(config, input);
-          return {
-            url: request.url,
-            body: JSON.stringify(request.body),
-            headers: { 'Content-Type': 'application/json' },
-            logFields: { background: input.background, outputFormat: input.output_format },
-          };
-        },
+        prepare: (config) => ({
+          ...generationRequest(config, input),
+          logFields: { background: input.background, outputFormat: input.output_format },
+        }),
       }),
   };
 
   const editTool = {
     name: 'azure_imageedit',
-    description:
-      'Edit existing images with an Azure OpenAI GPT-image deployment (images/edits). Provide one to 16 local PNG/JPEG image paths plus a text instruction; an optional PNG mask limits edits to its transparent areas. Requires AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_IMAGE_DEPLOYMENT env vars, or equivalent plugin options. Supports image size, quality, batches of 1–10 edited images, and input-fidelity control.',
+    description: `Edit and save images with the configured Azure image deployment (API family: ${editConfig.apiFamily}). Provide local PNG/JPEG paths and a text instruction.`,
     input: EditInput,
     output: Output,
     execute: async (input: typeof EditInput.Type, toolCtx: Pick<ToolContext, 'signal' | 'progress'>) =>
@@ -343,13 +351,10 @@ function createToolsWithStats(options: unknown, directory: string) {
         input,
         toolCtx,
         prepare: async (config, signal) => {
-          validateOutputOptions(input);
+          validateEditOptions(config, input);
           const { images, mask } = await readEditImages(directory, input, signal);
-          const request = editRequest(config, input, images, mask);
           return {
-            url: request.url,
-            body: request.body,
-            headers: {},
+            ...editRequest(config, input, images, mask),
             logFields: {
               inputImages: images.map((image) => image.filename),
               inputFormats: images.map((image) => image.format.ext),
@@ -468,15 +473,12 @@ function formatCounts(counts: Map<string, number>): string {
   );
 }
 
-function formatImageStats(
-  stats: ImageStats,
-  configs: { generate: ReturnType<typeof requireConfig>; edit: ReturnType<typeof requireConfig> },
-): string {
+function formatImageStats(stats: ImageStats, configs: { generate: ImageConfig; edit: ImageConfig }): string {
   const avgGenerated = stats.generated > 0 ? Math.round(stats.generatedMs / stats.generated) : 0;
   return [
     '**azure-image stats** (since last plugin reload)',
-    `generate: ${configs.generate.deployment} · endpoint: ${parseEndpoint(configs.generate.endpoint).origin}`,
-    `edit: ${configs.edit.deployment} · endpoint: ${parseEndpoint(configs.edit.endpoint).origin}`,
+    `generate: ${configs.generate.deployment} · endpoint: ${configs.generate.endpoint.origin} · API: ${configs.generate.apiFamily}`,
+    `edit: ${configs.edit.deployment} · endpoint: ${configs.edit.endpoint.origin} · API: ${configs.edit.apiFamily}`,
     `calls: ${stats.calls} (generate ${stats.generateCalls}, edit ${stats.editCalls}) — generated ${stats.generated} (avg ${avgGenerated}ms) · failed ${stats.failed}`,
     `images: ${stats.images} · ${stats.totalBytes} bytes · formats: ${formatCounts(stats.formats)}`,
     `failures by reason: ${formatCounts(stats.failureReasons)}`,
@@ -491,6 +493,7 @@ function formatImageStats(
 function resolveToolOptions(configured: typeof Options.Type, kind: 'generate' | 'edit') {
   const overrides = kind === 'generate' ? configured.azure_imagegen : configured.azure_imageedit;
   return {
+    apiFamily: overrides?.apiFamily ?? configured.apiFamily ?? 'openai',
     endpoint: overrides?.endpoint ?? configured.endpoint,
     apiKey: overrides?.apiKey ?? configured.apiKey,
     deployment: overrides?.deployment ?? configured.deployment,
@@ -499,7 +502,7 @@ function resolveToolOptions(configured: typeof Options.Type, kind: 'generate' | 
   };
 }
 
-function requireConfig(options: typeof Options.Type) {
+function requireConfig(options: ReturnType<typeof resolveToolOptions>) {
   const endpoint = (options.endpoint ?? process.env.AZURE_OPENAI_ENDPOINT ?? process.env.AZURE_OPENAI_BASE_URL)?.trim();
   const apiKey = (options.apiKey ?? process.env.AZURE_OPENAI_API_KEY ?? process.env.AZURE_IMAGE_API_KEY)?.trim();
   const deployment = (
@@ -512,16 +515,21 @@ function requireConfig(options: typeof Options.Type) {
   if (!apiKey) throw new Error('Missing Azure API key: set AZURE_OPENAI_API_KEY or plugin option `apiKey`');
   if (!deployment)
     throw new Error('Missing Azure image deployment: set AZURE_IMAGE_DEPLOYMENT or plugin option `deployment`');
-  parseEndpoint(endpoint);
-
-  return {
-    endpoint,
+  const config = {
+    endpoint: parseEndpoint(endpoint),
     apiKey,
     deployment,
     apiVersion: (options.apiVersion ?? process.env.AZURE_OPENAI_IMAGE_API_VERSION)?.trim() || undefined,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   };
+  if (options.apiFamily === 'bfl') {
+    const bflModel = resolveBflEndpoint(config.endpoint, deployment, config.apiVersion);
+    return { ...config, apiFamily: options.apiFamily, bflModel };
+  }
+  return { ...config, apiFamily: options.apiFamily };
 }
+
+type ImageConfig = ReturnType<typeof requireConfig>;
 
 function parseEndpoint(endpoint: string): URL {
   let url: URL;
@@ -536,15 +544,47 @@ function parseEndpoint(endpoint: string): URL {
   return url;
 }
 
-function imageRequestUrl(config: ReturnType<typeof requireConfig>, operation: 'generations' | 'edits') {
-  const url = parseEndpoint(config.endpoint);
+function resolveBflEndpoint(endpoint: URL, deployment: string, apiVersion: string | undefined) {
+  const base = endpoint.pathname.replace(/\/+$/u, '');
+  const pathPrefix = `${BFL_API_PATH}/`;
+  const pathStart = base.lastIndexOf(pathPrefix);
+  const deploymentName = deployment.toLowerCase();
+  const model =
+    pathStart === -1
+      ? BFL_MODELS.find(({ id, path }) => id.toLowerCase() === deploymentName || path === deploymentName)
+      : BFL_MODELS.find(({ path }) => path === base.slice(pathStart + pathPrefix.length));
+  if (!model) {
+    throw new Error(
+      `Invalid Azure BFL endpoint or deployment: use a known FLUX model name or set endpoint to the full ${BFL_API_PATH}/<model-path> URL`,
+    );
+  }
+
+  const prefix = pathStart === -1 ? base : base.slice(0, pathStart);
+  const apiBase = prefix.endsWith(BFL_API_PATH) ? prefix : `${prefix}${BFL_API_PATH}`;
+  endpoint.pathname = `${apiBase}/${model.path}`;
+  endpoint.searchParams.set('api-version', apiVersion ?? (endpoint.searchParams.get('api-version') || V1_API_VERSION));
+  return model;
+}
+
+type ImageOperation = 'generations' | 'edits';
+
+function openaiImageRoute(config: ImageConfig, operation: ImageOperation) {
+  const url = new URL(config.endpoint);
   const base = url.pathname.replace(/\/+$/u, '');
   const v1 = base.endsWith('/openai/v1');
   url.pathname = v1
     ? `${base}/images/${operation}`
     : `${base}/openai/deployments/${encodeURIComponent(config.deployment)}/images/${operation}`;
   url.searchParams.set('api-version', config.apiVersion ?? (v1 ? V1_API_VERSION : DEPLOYMENT_API_VERSION));
-  return { url, v1 };
+  return { url, model: v1 ? config.deployment : undefined };
+}
+
+function maiImageUrl(config: ImageConfig, operation: ImageOperation): URL {
+  const url = new URL(config.endpoint);
+  const base = url.pathname.replace(/\/+$/u, '').replace(/\/mai\/v1(?:\/images\/(?:generations|edits))?$/u, '');
+  url.pathname = `${base}${MAI_API_PATH}/images/${operation}`;
+  url.searchParams.delete('api-version');
+  return url;
 }
 
 function validateOutputOptions(input: {
@@ -558,22 +598,79 @@ function validateOutputOptions(input: {
     throw new Error('output_compression requires output_format: "jpeg"');
 }
 
-function generationRequest(config: ReturnType<typeof requireConfig>, input: typeof Input.Type) {
-  validateOutputOptions(input);
-  const { url, v1 } = imageRequestUrl(config, 'generations');
+function validateNativeOptions(apiFamily: 'mai' | 'bfl', input: typeof Input.Type | typeof EditInput.Type): void {
+  const editing = 'images' in input;
+  const unsupported = Object.entries({
+    'n > 1': (input.n ?? 1) > 1,
+    quality: input.quality !== undefined && input.quality !== 'auto',
+    background: input.background === 'transparent' && (apiFamily === 'bfl' || editing),
+    'output_format: jpeg': apiFamily === 'mai' && input.output_format === 'jpeg',
+    output_compression: input.output_compression !== undefined,
+    mask: editing && input.mask !== undefined,
+    input_fidelity: editing && input.input_fidelity !== undefined,
+    'explicit size for edits': apiFamily === 'mai' && editing && input.size !== undefined && input.size !== 'auto',
+  })
+    .filter(([, supplied]) => supplied)
+    .map(([name]) => name);
+  if (unsupported.length > 0) {
+    throw new Error(`Invalid image input: ${apiFamily.toUpperCase()} does not support ${unsupported.join(', ')}`);
+  }
+}
 
+function validateEditOptions(config: ImageConfig, input: typeof EditInput.Type): void {
+  if (config.apiFamily === 'openai') {
+    validateOutputOptions(input);
+    return;
+  }
+
+  const limit = config.apiFamily === 'bfl' ? config.bflModel.editImageLimit : MAI_EDIT_IMAGE_LIMIT;
+  if (limit === 0) {
+    throw new Error('Invalid image input: FLUX-1.1-pro supports generation only; configure an edit-capable deployment');
+  }
+  if (input.images.length > limit) {
+    throw new Error(`Invalid image input: this deployment accepts at most ${limit} reference images`);
+  }
+  validateNativeOptions(config.apiFamily, input);
+}
+
+function imageDimensions(size: string | undefined, minimum = 1) {
+  if (size === undefined || size === 'auto') return undefined;
+  const [width, height] = size.split('x').map(Number);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < minimum || height < minimum) {
+    throw new Error(`Invalid image input: width and height must be integers of at least ${minimum} pixels`);
+  }
+  return { width, height };
+}
+
+function generationRequest(config: ImageConfig, input: typeof Input.Type): ImageRequest {
+  if (config.apiFamily !== 'openai') {
+    validateNativeOptions(config.apiFamily, input);
+    if (config.apiFamily === 'bfl') return bflRequest(config, input);
+    return {
+      url: maiImageUrl(config, 'generations'),
+      body: JSON.stringify({
+        model: config.deployment,
+        prompt: input.prompt,
+        ...imageDimensions(input.size, 768),
+        background: input.background === 'transparent' ? 'transparent' : undefined,
+      }),
+    };
+  }
+
+  validateOutputOptions(input);
+  const { url, model } = openaiImageRoute(config, 'generations');
   return {
     url,
-    body: {
+    body: JSON.stringify({
       prompt: input.prompt,
       n: input.n ?? 1,
       size: input.size ?? DEFAULT_SIZE,
-      model: v1 ? config.deployment : undefined,
+      model,
       quality: input.quality,
       background: input.background,
       output_format: input.output_format,
       output_compression: input.output_compression,
-    },
+    }),
   };
 }
 
@@ -587,20 +684,27 @@ interface EditImageFile {
 }
 
 function editRequest(
-  config: ReturnType<typeof requireConfig>,
+  config: ImageConfig,
   input: typeof EditInput.Type,
   images: EditImageFile[],
   mask: EditImageFile | undefined,
-) {
-  const { url, v1 } = imageRequestUrl(config, 'edits');
+): ImageRequest {
+  if (config.apiFamily === 'bfl') return bflRequest(config, input, images);
+
+  const mai = config.apiFamily === 'mai';
+  const { url, model } = mai
+    ? { url: maiImageUrl(config, 'edits'), model: config.deployment }
+    : openaiImageRoute(config, 'edits');
   const body = new FormData();
-  if (v1) body.append('model', config.deployment);
-  // Azure's documented form uses repeated image[] parts for one or more inputs.
+  if (model !== undefined) body.append('model', model);
+  const imageField = mai ? 'image' : 'image[]';
   for (const image of images) {
-    body.append('image[]', new Blob([new Uint8Array(image.bytes)], { type: image.format.mime }), image.filename);
+    body.append(imageField, new Blob([new Uint8Array(image.bytes)], { type: image.format.mime }), image.filename);
   }
   if (mask) body.append('mask', new Blob([new Uint8Array(mask.bytes)], { type: mask.format.mime }), mask.filename);
   body.append('prompt', input.prompt);
+  if (mai) return { url, body };
+
   body.append('n', String(input.n ?? 1));
   body.append('size', input.size ?? DEFAULT_SIZE);
   if (input.quality !== undefined) body.append('quality', input.quality);
@@ -609,6 +713,43 @@ function editRequest(
   if (input.output_format !== undefined) body.append('output_format', input.output_format);
   if (input.output_compression !== undefined) body.append('output_compression', String(input.output_compression));
   return { url, body };
+}
+
+function aspectRatio(width: number, height: number): string {
+  let divisor = width;
+  let remainder = height;
+  while (remainder !== 0) {
+    [divisor, remainder] = [remainder, divisor % remainder];
+  }
+  return `${width / divisor}:${height / divisor}`;
+}
+
+function bflRequest(
+  config: Extract<ImageConfig, { apiFamily: 'bfl' }>,
+  input: typeof Input.Type,
+  images: EditImageFile[] = [],
+): ImageRequest {
+  const dimensions = imageDimensions(input.size);
+  const size =
+    config.bflModel.path === 'flux-kontext-pro' && dimensions
+      ? { aspect_ratio: aspectRatio(dimensions.width, dimensions.height) }
+      : dimensions;
+  const references: Record<string, string> = {};
+  for (const [index, image] of images.entries()) {
+    const field = index === 0 ? 'input_image' : `input_image_${index + 1}`;
+    references[field] = image.bytes.toString('base64');
+  }
+  return {
+    url: config.endpoint,
+    body: JSON.stringify({
+      model: config.deployment,
+      prompt: input.prompt,
+      ...size,
+      num_images: config.bflModel.path.startsWith('flux-2-') ? 1 : undefined,
+      output_format: input.output_format,
+      ...references,
+    }),
+  };
 }
 
 async function readEditImages(

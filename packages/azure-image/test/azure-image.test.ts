@@ -151,7 +151,7 @@ test('v1 endpoint uses deployment in model and detects JPEG bytes', async (t) =>
     return jsonResponse({ data: [{ b64_json: Buffer.from([255, 216, 255, 224]).toString('base64') }] });
   });
   const tool = createTool(
-    { endpoint: `${f.baseUrl}/openai/v1/`, apiKey: 'test-key', deployment: 'custom' },
+    { endpoint: `${f.baseUrl}/openai/v1/`, apiKey: 'test-key', deployment: 'custom', logPath: false },
     f.directory,
   )!;
   const result = await runTool(tool, { prompt: 'test', output_format: 'jpeg', output_compression: 80 });
@@ -275,7 +275,7 @@ test('setup registers azure_imagegen and azure_imageedit from ctx.options and ct
   const tools: Tool[] = [];
   const commands: CommandDefinition[] = [];
   const context = {
-    options: { endpoint: f.baseUrl, apiKey: 'setup-key', deployment: 'setup deployment' },
+    options: { endpoint: f.baseUrl, apiKey: 'setup-key', deployment: 'setup deployment', logPath: false },
     location: { directory: f.directory },
     tool: {
       async transform(callback: (editor: { add(tool: Tool): void }) => void) {
@@ -315,11 +315,14 @@ test('environment variables supply configuration and plugin options override the
   process.env.AZURE_OPENAI_ENDPOINT = f.baseUrl;
   process.env.AZURE_OPENAI_API_KEY = 'env-key';
   process.env.AZURE_IMAGE_DEPLOYMENT = 'env deployment';
-  await runTool(createTool({}, f.directory)!, { prompt: 'env only' });
+  await runTool(createTool({ logPath: false }, f.directory)!, { prompt: 'env only' });
   assert.deepEqual(seen, ['/openai/deployments/env%20deployment/images/generations env-key']);
 
   await runTool(
-    createTool({ endpoint: f.baseUrl, apiKey: 'option-key', deployment: 'option deployment' }, f.directory)!,
+    createTool(
+      { endpoint: f.baseUrl, apiKey: 'option-key', deployment: 'option deployment', logPath: false },
+      f.directory,
+    )!,
     { prompt: 'options win' },
   );
   assert.deepEqual(seen, [
@@ -347,6 +350,7 @@ test('per-tool azure_imagegen/azure_imageedit options override top-level options
     apiKey: 'top-key',
     deployment: 'top deployment',
     apiVersion: 'top-version',
+    logPath: false,
     azure_imagegen: { apiKey: 'gen-key', deployment: 'gen deployment', apiVersion: 'gen-version' },
     azure_imageedit: { endpoint: editFixture.baseUrl, deployment: 'edit deployment', timeoutMs: 20 },
   };
@@ -361,6 +365,197 @@ test('per-tool azure_imagegen/azure_imageedit options override top-level options
     '/openai/deployments/gen%20deployment/images/generations?api-version=gen-version gen-key',
     '/openai/deployments/edit%20deployment/images/edits?api-version=top-version top-key',
   ]);
+});
+
+test('MAI uses its own routes, numeric generation dimensions, and repeated edit image parts', async (t) => {
+  const f = await fixture(
+    t,
+    async (request) => {
+      const url = new URL(request.url);
+      assert.equal(url.searchParams.has('api-version'), false);
+      assert.equal(request.headers.get('api-key'), 'test-key');
+      assert.equal(request.headers.has('authorization'), false);
+      if (url.pathname === '/mai/v1/images/generations') {
+        assert.equal(request.headers.get('content-type'), 'application/json');
+        assert.deepEqual(await request.json(), {
+          model: 'my-mai-deployment',
+          prompt: 'generate',
+          width: 1536,
+          height: 1024,
+          background: 'transparent',
+        });
+      } else {
+        assert.equal(url.pathname, '/mai/v1/images/edits');
+        const form = await request.formData();
+        assert.equal(form.get('model'), 'my-mai-deployment');
+        assert.equal(form.get('prompt'), 'edit');
+        assert.deepEqual([...form.keys()].sort(), ['image', 'image', 'model', 'prompt']);
+        const images = form.getAll('image');
+        assert.ok(images[0] instanceof File);
+        assert.ok(images[1] instanceof File);
+        assert.deepEqual(Buffer.from(await images[0].arrayBuffer()), png);
+        assert.deepEqual(Buffer.from(await images[1].arrayBuffer()), jpeg);
+      }
+      return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+    },
+    { apiFamily: 'mai', deployment: 'my-mai-deployment', apiVersion: 'openai-fallback-version' },
+  );
+  const generated = await f.run({ prompt: 'generate', size: '1536x1024', background: 'transparent', n: 1 });
+  await writeFile(join(f.directory, 'second.jpg'), jpeg);
+
+  const editTool = createEditTool(
+    {
+      apiFamily: 'openai',
+      endpoint: f.baseUrl,
+      apiKey: 'test-key',
+      deployment: 'my-mai-deployment',
+      azure_imageedit: { apiFamily: 'mai', endpoint: `${f.baseUrl}/mai/v1/?api-version=preview` },
+      logPath: false,
+    },
+    f.directory,
+  )!;
+  const edited = await runEditTool(editTool, {
+    prompt: 'edit',
+    images: [generated.output.files[0], 'second.jpg'],
+    size: 'auto',
+    output_format: 'png',
+  });
+  assert.deepEqual(await readFile(edited.output.files[0]), png);
+});
+
+test('BFL uses Bearer auth and JSON for FLUX.2 generation and multi-image edits', async (t) => {
+  const f = await fixture(
+    t,
+    async (request) => {
+      const url = new URL(request.url);
+      assert.equal(request.headers.has('api-key'), false);
+      if (url.pathname === '/result') {
+        assert.equal(request.headers.has('authorization'), false);
+        return new Response(png);
+      }
+      assert.equal(url.pathname, '/providers/blackforestlabs/v1/flux-2-pro');
+      assert.equal(url.searchParams.get('api-version'), 'preview');
+      assert.equal(request.headers.get('authorization'), 'Bearer test-key');
+      assert.equal(request.headers.get('content-type'), 'application/json');
+      const body = (await request.json()) as Record<string, unknown>;
+      if (body.prompt === 'generate') {
+        assert.deepEqual(body, {
+          model: 'FLUX.2-pro',
+          prompt: 'generate',
+          width: 1536,
+          height: 1024,
+          num_images: 1,
+          output_format: 'jpeg',
+        });
+        return jsonResponse({ data: [{ b64_json: jpeg.toString('base64') }] });
+      }
+      assert.deepEqual(body, {
+        model: 'FLUX.2-pro',
+        prompt: 'edit',
+        num_images: 1,
+        input_image: jpeg.toString('base64'),
+        input_image_2: png.toString('base64'),
+      });
+      return jsonResponse({ data: [{ url: new URL('/result', request.url).href }] });
+    },
+    { apiFamily: 'bfl', deployment: 'FLUX.2-pro' },
+  );
+  const generated = await f.run({ prompt: 'generate', size: '1536x1024', output_format: 'jpeg' });
+  assert.ok(generated.output.files[0].endsWith('.jpg'));
+  await writeFile(join(f.directory, 'reference.png'), png);
+  const edited = await f.runEdit({
+    prompt: 'edit',
+    images: [generated.output.files[0], 'reference.png'],
+    size: 'auto',
+  });
+  assert.deepEqual(await readFile(edited.output.files[0]), png);
+});
+
+test('BFL resolves FLUX model routes separately from deployment names', async (t) => {
+  const seen: Array<{ route: string; body: unknown }> = [];
+  const f = await fixture(t, async (request) => {
+    const url = new URL(request.url);
+    seen.push({ route: url.pathname + url.search, body: await request.json() });
+    return jsonResponse({ data: [{ b64_json: png.toString('base64') }] });
+  });
+  const options = { apiFamily: 'bfl', endpoint: f.baseUrl, apiKey: 'test-key', logPath: false };
+  await runTool(
+    createTool(
+      { ...options, endpoint: `${f.baseUrl}/providers/blackforestlabs/v1/flux-2-flex`, deployment: 'custom-flex' },
+      f.directory,
+    )!,
+    { prompt: 'flex' },
+  );
+  await writeFile(join(f.directory, 'reference.png'), png);
+  await runEditTool(createEditTool({ ...options, deployment: 'FLUX.1-Kontext-pro' }, f.directory)!, {
+    prompt: 'kontext',
+    images: ['reference.png'],
+    size: '1536x1024',
+  });
+  const flux11 = { ...options, deployment: 'FLUX-1.1-pro' };
+  await runTool(createTool(flux11, f.directory)!, { prompt: 'flux 1.1', size: '1024x1024' });
+  await assert.rejects(
+    runEditTool(createEditTool(flux11, f.directory)!, { prompt: 'edit', images: ['reference.png'] }),
+    /FLUX-1\.1-pro supports generation only/u,
+  );
+  assert.deepEqual(seen, [
+    {
+      route: '/providers/blackforestlabs/v1/flux-2-flex?api-version=preview',
+      body: { model: 'custom-flex', prompt: 'flex', num_images: 1 },
+    },
+    {
+      route: '/providers/blackforestlabs/v1/flux-kontext-pro?api-version=preview',
+      body: {
+        model: 'FLUX.1-Kontext-pro',
+        prompt: 'kontext',
+        aspect_ratio: '3:2',
+        input_image: png.toString('base64'),
+      },
+    },
+    {
+      route: '/providers/blackforestlabs/v1/flux-pro-1.1?api-version=preview',
+      body: { model: 'FLUX-1.1-pro', prompt: 'flux 1.1', width: 1024, height: 1024 },
+    },
+  ]);
+});
+
+test('MAI and BFL reject unsupported options and excess reference images before HTTP', async (t) => {
+  let requests = 0;
+  const f = await fixture(
+    t,
+    () => {
+      requests++;
+      return jsonResponse({});
+    },
+    { apiFamily: 'mai' },
+  );
+  await assert.rejects(f.run({ prompt: 'generate', n: 2, quality: 'high' }), /MAI does not support n > 1, quality/u);
+  await assert.rejects(f.run({ prompt: 'generate', size: '512x1024' }), /at least 768 pixels/u);
+  await assert.rejects(f.runEdit({ prompt: 'edit', images: Array(6).fill('reference.png') }), /at most 5/u);
+  await assert.rejects(
+    f.runEdit({ prompt: 'edit', images: ['reference.png'], size: '1024x1024', mask: 'mask.png' }),
+    /MAI does not support mask, explicit size for edits/u,
+  );
+
+  const editTool = createEditTool(
+    {
+      endpoint: f.baseUrl,
+      apiKey: 'test-key',
+      deployment: 'unused-for-edit',
+      azure_imageedit: { apiFamily: 'bfl', deployment: 'FLUX.2-flex' },
+      logPath: false,
+    },
+    f.directory,
+  )!;
+  await assert.rejects(
+    runEditTool(editTool, { prompt: 'edit', images: Array(11).fill('reference.png') }),
+    /at most 10/u,
+  );
+  await assert.rejects(
+    runEditTool(editTool, { prompt: 'edit', images: ['reference.png'], mask: 'mask.png' }),
+    /BFL does not support mask/u,
+  );
+  assert.equal(requests, 0);
 });
 
 test('missing or invalid configuration fails at creation time, before registration or HTTP', async (t) => {
@@ -404,6 +599,16 @@ test('missing or invalid configuration fails at creation time, before registrati
       f.directory,
     ),
   );
+  const options = { endpoint: f.baseUrl, apiKey: 'test-key', deployment: 'top' };
+  assert.throws(() => createTool({ ...options, apiFamily: 'unsupported' }, f.directory), /apiFamily/u);
+  assert.throws(
+    () => createTool({ ...options, azure_imageedit: { apiFamily: 'unsupported' } }, f.directory),
+    /apiFamily/u,
+  );
+  assert.throws(
+    () => createTool({ ...options, azure_imageedit: { apiFamily: 'bfl' } }, f.directory),
+    /Invalid Azure BFL endpoint or deployment/u,
+  );
   const tools: Tool[] = [];
   const commands: CommandDefinition[] = [];
   const context = {
@@ -442,7 +647,10 @@ test('enabled: false loads as a no-op without configuration validation or regist
   assert.equal(createTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
   assert.equal(createEditTool({ enabled: false, endpoint: 123, timeoutMs: -1 }, f.directory), undefined);
   assert.equal(
-    createTool({ enabled: false, azure_imagegen: { endpoint: 123 }, azure_imageedit: { timeoutMs: -1 } }, f.directory),
+    createTool(
+      { enabled: false, azure_imagegen: { endpoint: 123 }, azure_imageedit: { apiFamily: 'unsupported' } },
+      f.directory,
+    ),
     undefined,
   );
   assert.throws(() => createTool({ enabled: 'false' }, f.directory), /enabled must be a boolean/);
@@ -508,6 +716,7 @@ test('generation logs metadata-only results and logPath options control the dest
   const [generated, failed] = entries;
   assert.equal(typeof generated.time, 'string');
   assert.equal(generated.event, 'generated');
+  assert.equal(generated.apiFamily, 'openai');
   assert.equal(generated.deployment, 'test deployment');
   assert.equal(generated.endpoint, ok.baseUrl);
   assert.equal(generated.apiVersion, '2025-04-01-preview');
@@ -521,6 +730,7 @@ test('generation logs metadata-only results and logPath options control the dest
   assert.equal(generated.totalBytes, png.length);
   assert.equal(typeof generated.durationMs, 'number');
   assert.deepEqual(Object.keys(failed).sort(), [
+    'apiFamily',
     'azureCode',
     'azureStatus',
     'deployment',
@@ -530,6 +740,7 @@ test('generation logs metadata-only results and logPath options control the dest
     'time',
   ]);
   assert.equal(failed.event, 'failed');
+  assert.equal(failed.apiFamily, 'openai');
   assert.equal(failed.reason, 'azure-error');
   assert.equal(failed.azureStatus, 429);
   assert.equal(failed.azureCode, 'RateLimit');
@@ -567,10 +778,11 @@ test('setup registers azure-image-stats reporting in-memory counters without sen
   const synthetic: Array<{ sessionID: string; text: string }> = [];
   const context = {
     options: {
+      apiFamily: 'mai',
       endpoint: f.baseUrl,
       apiKey: 'stats-key',
       deployment: 'stats deployment',
-      azure_imagegen: { deployment: 'stats gen deployment' },
+      azure_imagegen: { apiFamily: 'openai', deployment: 'stats gen deployment' },
       azure_imageedit: { deployment: 'stats edit deployment' },
       logPath: false,
     },
@@ -609,8 +821,11 @@ test('setup registers azure-image-stats reporting in-memory counters without sen
   assert.equal(synthetic.length, 1);
   assert.equal(synthetic[0].sessionID, 'test-session');
   assert.match(synthetic[0].text, /\*\*azure-image stats\*\* \(since last plugin reload\)/u);
-  assert.match(synthetic[0].text, /generate: stats gen deployment · endpoint: http:\/\/127\.0\.0\.1:\d+/u);
-  assert.match(synthetic[0].text, /edit: stats edit deployment · endpoint: http:\/\/127\.0\.0\.1:\d+/u);
+  assert.match(
+    synthetic[0].text,
+    /generate: stats gen deployment · endpoint: http:\/\/127\.0\.0\.1:\d+ · API: openai/u,
+  );
+  assert.match(synthetic[0].text, /edit: stats edit deployment · endpoint: http:\/\/127\.0\.0\.1:\d+ · API: mai/u);
   assert.match(synthetic[0].text, /calls: 0 \(generate 0, edit 0\) — generated 0 \(avg 0ms\) · failed 0/u);
   assert.match(synthetic[0].text, /failures by reason: none/u);
   assert.match(synthetic[0].text, /last generated: none/u);
@@ -795,6 +1010,7 @@ test('edit logs metadata-only results with operation and input basenames', async
   assert.ok(!(generated.files as string[])[0].includes('/'));
   assert.equal(generated.totalBytes, png.length);
   assert.deepEqual(Object.keys(failed).sort(), [
+    'apiFamily',
     'azureCode',
     'azureStatus',
     'deployment',
