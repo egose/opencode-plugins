@@ -24,6 +24,9 @@ jobs:
       - name: Setup Tools
         uses: ./.github/actions/setup-tools
 
+      - name: Validate skill catalog
+        run: npm run check:skills
+
       - name: Setup NPM Packages
         uses: ./.github/actions/setup-npm
 
