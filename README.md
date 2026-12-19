@@ -13,8 +13,14 @@ installing a plugin or JavaScript dependencies.
 | [task-file-cleanup](skills/task-file-cleanup/SKILL.md) | `@task-file-cleanup Review docs/tasks/ for stale or duplicate tasks. Report proposed changes only.`                    |
 
 The [catalog](skills/index.json) provides both skills together. Cleanup uses
-the status and dependency rules in `task-as-you-go`. The task template and
-delegation guide are available when a plan needs them.
+the status and dependency rules in `task-as-you-go`. For delegated work, see
+the [task template](skills/task-as-you-go/templates/task.md) and
+[delegation guide](skills/task-as-you-go/references/delegation.md).
+
+The [recommended agent profiles](skills/task-as-you-go/references/agent-profiles.md)
+cover six roles with a sample `opencode.jsonc` and guidance for choosing models
+in your workspace. The implementer owns tests for each change. Add a tester
+when you need independent verification or additional coverage.
 
 ### Load the catalog
 

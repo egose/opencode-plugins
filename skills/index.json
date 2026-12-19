@@ -2,8 +2,8 @@
   "skills": [
     {
       "name": "task-as-you-go",
-      "version": "0.1.0",
-      "files": ["SKILL.md", "references/delegation.md", "templates/task.md"]
+      "version": "0.3.0",
+      "files": ["SKILL.md", "references/agent-profiles.md", "references/delegation.md", "templates/task.md"]
     },
     {
       "name": "task-file-cleanup",

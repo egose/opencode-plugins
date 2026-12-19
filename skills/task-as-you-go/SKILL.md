@@ -1,6 +1,6 @@
 ---
 name: task-as-you-go
-description: Create task files, backlogs, implementation briefs, or remediation plans when requested or required by the repository. Track status, dependencies, acceptance criteria, and verification in existing plans, including those under docs/tasks.
+description: Create task files, backlogs, implementation briefs, or remediation plans when requested or required by the repository. Track status, dependencies, agent assignments, acceptance criteria, and verification in existing plans, including those under docs/tasks.
 license: Apache-2.0
 metadata:
   author: Junmin Ahn
@@ -87,13 +87,27 @@ Match acceptance criteria to the finding:
   evidence-backed answer and recommendation. No code change is needed to
   complete the investigation.
 
+For each implementation task, include the behavior to test in the acceptance
+criteria. The implementer writes or updates the relevant tests with the code,
+runs the required checks, and reports the results, even when a separate tester
+is assigned. If automated coverage is impractical, explain why and specify an
+alternative check. Add a [separate tester](references/delegation.md#assign-testing)
+only for a distinct verification need or an explicit requirement.
+
 For contract changes, state the current and intended behavior and include the
 affected tests, documentation, and release notes as appropriate.
 
-For a new plan with multiple tasks, read the [plan template](templates/task.md).
-Keep shared context and commands at document level. For agent assignments or
-coordinated reviews, read the [delegation guide](references/delegation.md).
-Delegate only when authorized by the user or applicable instructions.
+For a new plan with multiple tasks or several assignments on one task, read the
+[plan template](templates/task.md). Keep shared context and commands at document level.
+
+For delegated work, record `Agent ID: <id>` for each assignment. Use the ID the
+user requested. Otherwise, match the work to a description in the `subagent`
+tool's catalog and copy the exact ID. Keep provider, model, and effort in the
+OpenCode agent profile.
+
+Read the [delegation guide](references/delegation.md) when planning or executing
+assignments and coordinated reviews. Delegate only when authorized by the user
+or applicable instructions.
 
 ## Status and dependencies
 

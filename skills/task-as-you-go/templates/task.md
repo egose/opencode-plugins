@@ -19,13 +19,29 @@ and repeat the task section for each independently verifiable outcome.
 
 Status: pending
 
+Agent ID: <exact subagent ID for delegated work>
+
 - Finding: <current behavior or question, impact, and source>
 - Outcome: <required result and constraints>
-- Acceptance criteria: <observable behavior or evidence that answers the question>
-- Verification: <shared check name or task-specific procedure>
+- Acceptance criteria: <observable outcome and required test coverage, or evidence that answers the question>
+- Verification: <tests and checks the assignee must run, or a shared check name>
 ```
 
-Add only the fields that affect execution, next to the task's status:
+Omit `Agent ID:` for work handled directly. Keep a routine fix and its
+regression test in one assignment. For multiple assignments on one task,
+replace the single field with one row per assignment. For example, pagination
+may need an independent API check beyond the implementer's unit tests. Use
+these IDs only if available:
+
+```markdown
+| Assignment                                              | Agent ID      | Start when                 |
+| ------------------------------------------------------- | ------------- | -------------------------- |
+| Add pagination and unit tests for empty and final pages | `implementer` | Prerequisites are complete |
+| Test for skipped or duplicate IDs across API requests   | `tester`      | Implementation checks pass |
+| Review the API contract and test results                | `reviewer`    | API checks pass            |
+```
+
+Add other fields next to the task's status only when they affect execution:
 
 - `Kind:` defect, improvement, or investigation, if the distinction needs emphasis.
 - `Priority:` level and rationale when tasks compete for attention.
