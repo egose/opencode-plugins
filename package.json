@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "version": "0.6.0",
+  "author": "Junmin Ahn",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/egose/opencode-plugins.git"
@@ -18,7 +20,8 @@
     "test": "npm run test --workspaces",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "check": "npm run format:check && npm run typecheck && npm test",
+    "check:skills": "node scripts/validate-skills.mjs",
+    "check": "npm run check:skills && npm run format:check && npm run typecheck && npm test",
     "changelog": "node node_modules/@repo-toolkit/changelog/cli.js",
     "release": "release-it"
   },

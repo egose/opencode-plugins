@@ -2,19 +2,21 @@
 
 ## Repository purpose and layout
 
-This repository is a collection of independent OpenCode V2 plugins, not one
-aggregate plugin. Read the root README and the affected package's README before
-making changes.
+This repository contains independent OpenCode V2 plugins and a Markdown skill
+catalog. Read the root README and the affected package's README or skill's
+`SKILL.md` before making changes.
 
 - `packages/<plugin-name>/`: one independently installable npm workspace per plugin.
 - `packages/<plugin-name>/src/index.ts`: default `Plugin.define` server entrypoint.
 - `packages/<plugin-name>/test/`: package tests and synthetic fixtures.
+- `skills/`: the source of truth for the published skills and their supporting files.
+- `skills/index.json`: the OpenCode V2 HTTP catalog, checked by `scripts/validate-skills.mjs`.
 - `examples/`: user-facing OpenCode configuration examples; these are not active
   repository or user configuration.
 - `package.json`, `package-lock.json`, `tsconfig.base.json`, `.prettierrc.json`:
   shared workspace configuration and development tools.
-- `.github/`: npm-based CI — `test.yml` runs `npm run check` as the quality
-  gate, `pre-commit.yml` runs the pre-commit hooks, `release-tag-changelog.yml`
+- `.github/`: `test.yml` checks the catalog, plugin types, and tests;
+  `pre-commit.yml` runs the pre-commit hooks, `release-tag-changelog.yml`
   (manual dispatch) creates release-candidate PRs and `v*.*.*` tags, and
   `release.yml` publishes GitHub releases on those tags; composite actions live
   under `.github/actions/`.
@@ -31,7 +33,25 @@ making changes.
 - `renovate.json`, `.tool-versions`: dependency automation and local asdf tool
   pins (Node and Python only; this repo does not use Bun, Helm, or Docker).
 
-## Implementation conventions
+## Skill conventions
+
+- Follow <https://opencode.ai/docs/skills>. Create `skills/<id>/SKILL.md` with
+  a stable lowercase kebab-case ID, a matching `name`, and a single-line
+  `description` explaining when to use it. Keep the license and author in frontmatter.
+- Edit the repository copy directly. Keep supporting files under the skill's
+  directory. List `SKILL.md` and every supporting file exactly once in that
+  skill's `files` array in `skills/index.json`. Paths are relative to the skill.
+- Keep companion skills in sibling directories. Use relative Markdown links
+  to shared rules and simple heading anchors. Check both skills when renaming a
+  referenced heading. Keep backups and machine-specific files out of `skills/`.
+- Increment the affected catalog entry's `version` whenever its files change,
+  including templates and references. OpenCode uses this value to refresh cached
+  files independently of the repository's Git tags.
+- Update the README skill table and `examples/opencode.skills.jsonc` as needed.
+  Configure the catalog directory in `skills`. Run `npm run check:skills` from
+  the root; the check uses only Node.js and also runs in CI.
+
+## Plugin conventions
 
 - Target OpenCode V2. Check the current official documentation before changing
   plugin APIs, hooks, loading instructions, or configuration syntax:

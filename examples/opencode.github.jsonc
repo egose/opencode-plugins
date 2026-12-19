@@ -1,8 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
   // Install Gitleaks separately and make it available to the OpenCode server.
-  // Azure Image likewise needs an Azure GPT-image deployment (see its README
-  // for the plugin options that can supply endpoint, API key, and deployment).
+  // Azure Image needs a supported Azure image deployment (see its README for
+  // API families and endpoint, API key, and deployment options).
   // The revision after "#" can be a branch ("main"), a per-package release tag,
   // or a full commit SHA (only a full SHA pins the installed revision):
   // "plugins": ["github:egose/opencode-plugins#secret-guardrail/v0.1.0::path:packages/secret-guardrail"],
